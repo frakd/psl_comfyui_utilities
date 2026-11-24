@@ -1,25 +1,34 @@
-"""PSL RTX 分片放大视频合成节点。
+"""PSL RTX 分片插帧放大视频合成节点。
 
 PSLRtxChunkedVideoCombine（RTX Chunked Upscale Video Combine (Memory)）：
-    IMAGE batch + 可选整段音频 → 按帧数分片 → 每片用 RTX Video Super
-    Resolution 的等比模式（scale by multiplier）放大 → 顺序写入同一条
-    内存 fragmented MP4 → 输出官方 VIDEO。视频帧全程不落盘。
+    IMAGE batch + 可选整段音频 → 按帧数分片 → 每片先在源分辨率做 RTX Video Frame
+    Generation 插帧，再用 RTX Video Super Resolution 的等比模式（scale by
+    multiplier）放大每一个输出帧 → 顺序写入同一条内存 fragmented MP4 → 输出
+    官方 VIDEO。视频帧全程不落盘。
 
-与「RTXVideoSuperResolution → PSLVideoCombineMemory」两节点串联的区别：
-  1. 同一次 execute 内完成，VSR 引擎只 load 一次并跨分片复用，避免每个
-     分片重复初始化；
-  2. 每片写完立即释放该片的 GPU 中转张量与放大帧引用，并 empty_cache，
-     长视频的瞬时内存只与 frames_per_chunk 相关；
-  3. 所有分片写入同一个 ffmpeg 进程（同一编码会话、同一条 stdin），输出
+与「RTXVideoFrameGeneration → RTXVideoSuperResolution → PSLVideoCombineMemory」
+三节点串联的区别：
+  1. 插帧结果只存在于 GPU 上并立即送进放大，不回写 IMAGE batch：插帧后的整段
+     视频（帧数 × multiplier）既不进内存，也不会被 ComfyUI 输出缓存持有；
+  2. 两个引擎各 load 一次并跨分片复用，避免每个分片重复初始化；
+  3. 每片写完立即释放该片的 GPU 中转张量，并 empty_cache，长视频的瞬时内存
+     只与 frames_per_chunk 相关；
+  4. 所有分片写入同一个 ffmpeg 进程（同一编码会话、同一条 stdin），输出
      天然连续，不需要把分段 MP4 再拼接（无时间戳/extradata 兼容问题）。
 
+分片边界：帧对定义在输入帧序列上而不是分片上。若把每个分片独立插帧，会丢掉
+「上一片末帧 → 本片首帧」这一对之间的全部中间帧；这里跨分片保留上一帧的 GPU
+张量（仅一帧），输出帧序与不分片时完全一致：
+    f0, g(f0,f1,1..m-1), f1, g(f1,f2,1..m-1), f2, ...
+
 已知限制：上游 IMAGE batch 本体由 ComfyUI 缓存持有，节点内无法释放；
-本节点能省的是放大结果、编码缓冲与显存。音频与 PSLVideoCombineMemory
+本节点能省的是插帧结果、放大结果、编码缓冲与显存。音频与 PSLVideoCombineMemory
 相同：ffmpeg 只有一条 stdin 被视频帧占用，整段音频写成临时 f32le 裸流
 文件后与视频同一条命令 mux（apad + shortest 对齐），该文件在同一次
 execute 内删除；视频本身全程走内存。
 """
 
+import contextlib
 import gc
 import logging
 import os
@@ -49,10 +58,12 @@ try:
     import nvvfx
 
     _VSR_QUALITY_OPTIONS = list(nvvfx.QualityLevel.__members__)
+    _FG_MODE_OPTIONS = list(nvvfx.VideoFrameGeneration.Mode.__members__)
     _VSR_IMPORT_ERROR = None
 except ImportError as exc:  # 未装 nvvfx 时本包其余节点仍可正常加载
     nvvfx = None
     _VSR_QUALITY_OPTIONS = ["ULTRA"]
+    _FG_MODE_OPTIONS = ["LOW", "MEDIUM", "HIGH"]
     _VSR_IMPORT_ERROR = str(exc)
 
 logger = logging.getLogger("psl.rtx_chunked")
@@ -63,6 +74,10 @@ _MAX_BATCH_PIXELS = 1024 * 1024 * 16
 _ENCODING_RGB8 = "8-bit RGB"
 _ENCODING_RGB10A2 = "10-bit RGB (RGB10A2)"
 _IMAGE_ENCODINGS = (_ENCODING_RGB8, _ENCODING_RGB10A2)
+
+# 与 RTXVideoFrameGeneration 的 generation_type 取值一致。
+_FG_TYPE_MULTIPLIER = "frame rate multiplier"
+_FG_TYPE_TIMESTEP = "specific timestep"
 
 
 def _pack_rgb10a2(image: torch.Tensor) -> torch.Tensor:
@@ -131,16 +146,92 @@ def _finish_encoder(proc, readers, out_buf: BytesIO, err_buf: BytesIO, args: lis
     return out_buf
 
 
-def _effect_frame_bytes(effect, frame: torch.Tensor, image_encoding: str) -> bytes:
-    """单帧 VSR 输出 → rgb24 字节：放大与量化都在 GPU，只回传 uint8。"""
-    result = effect.run(frame).image
-    output = torch.from_dlpack(result).clone()
+def _effect_frame_rgb24(effect, frame: torch.Tensor, image_encoding: str):
+    """单帧 VSR 输出 → HWC uint8：放大与量化都在 GPU，只回传 uint8。"""
+    output = torch.from_dlpack(effect.run(frame).image).clone()
     if image_encoding == _ENCODING_RGB10A2:
         output = _unpack_rgb10a2(output)
     else:
         output = output.movedim(0, -1)
-    quantized = (output * 255.0 + 0.5).clamp_(0, 255).to(torch.uint8)
-    return quantized.cpu().numpy().tobytes()
+    # clone 是本节点独占的缓冲，原地乘加可省掉两个同尺寸 float 中间张量
+    output.mul_(255.0).add_(0.5).clamp_(0.0, 255.0)
+    quantized = output.to(torch.uint8)
+    if not quantized.is_contiguous():
+        quantized = quantized.contiguous()
+    return quantized.cpu().numpy()
+
+
+def _resolve_generation(generation_type: dict) -> tuple:
+    """generation_type → (每对输入帧生成的中间帧数, 输出帧率倍数, timestep 或 None)。"""
+    selected = generation_type["generation_type"]
+    if selected == _FG_TYPE_MULTIPLIER:
+        multiplier = int(generation_type["multiplier"])
+        if not 1 <= multiplier <= 16:
+            raise ValueError(f"multiplier 应为 [1, 16] 内的整数，实际为 {multiplier}")
+        return multiplier - 1, multiplier, None
+    if selected == _FG_TYPE_TIMESTEP:
+        timestep = float(generation_type["timestep"])
+        if not 0.0 < timestep < 1.0:
+            raise ValueError(f"timestep 应在 (0, 1) 内，实际为 {timestep}")
+        return 1, 2, timestep
+    raise ValueError(
+        f"未知 generation_type：{selected}，可选：[{_FG_TYPE_MULTIPLIER}, {_FG_TYPE_TIMESTEP}]"
+    )
+
+
+def _generate_frame(frame_gen, previous: torch.Tensor, current: torch.Tensor,
+                    step: int, timestep, shot_change: bool) -> torch.Tensor:
+    if timestep is None:
+        result = frame_gen.run(previous, current, frame_index=step, shot_change=shot_change)
+    else:
+        result = frame_gen.run_at_timestep(previous, current, timestep, shot_change=shot_change)
+    return torch.from_dlpack(result.image).clone()
+
+
+def _encode_frames(images: torch.Tensor, frames_per_chunk: int, hop_frames: int, device: torch.device,
+                   image_encoding: str, vsr, frame_gen, generated_per_pair: int, timestep,
+                   shot_change: bool, write, pbar) -> None:
+    """按分片把「插帧 → 放大 → 量化」后的帧依次交给 write。
+
+    插帧在源分辨率上做，再放大每一个输出帧：输出与「先插帧后放大」串联一致，
+    而插帧模型只需处理低分辨率输入。frame_gen 为 None 时不插帧（直接放大）。
+    分片边界靠 previous 跨分片留存上一帧（仅一帧）来衔接，见模块说明。
+    """
+    n_frames = images.shape[0]
+    interpolate = frame_gen is not None
+    previous = None
+    n_chunks = (n_frames + frames_per_chunk - 1) // frames_per_chunk
+    for chunk_index, chunk_start in enumerate(range(0, n_frames, frames_per_chunk), start=1):
+        chunk_end = min(chunk_start + frames_per_chunk, n_frames)
+        comfy.model_management.throw_exception_if_processing_interrupted()
+        for hop_start in range(chunk_start, chunk_end, hop_frames):
+            batch = images[hop_start:min(hop_start + hop_frames, chunk_end)].to(
+                device=device, dtype=torch.float32
+            )
+            if image_encoding == _ENCODING_RGB10A2:
+                prepared = _pack_rgb10a2(batch)  # [b,H,W] uint32
+            else:
+                prepared = batch.movedim(-1, 1).contiguous()  # [b,3,H,W]
+            del batch
+            for offset in range(prepared.shape[0]):
+                input_index = hop_start + offset
+                frame = prepared[offset]
+                if interpolate and input_index > 0:
+                    for step in range(1, generated_per_pair + 1):
+                        generated = _generate_frame(frame_gen, previous, frame, step, timestep, shot_change)
+                        write(_effect_frame_rgb24(vsr, generated, image_encoding))
+                        pbar.update(1)
+                write(_effect_frame_rgb24(vsr, frame, image_encoding))
+                pbar.update(1)
+                if interpolate:
+                    previous = frame
+        # 该分片已全部编码进同一条 ffmpeg 管道：释放中转张量与显存
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        logger.debug(
+            "分片 %d/%d 完成：输入帧 %d-%d", chunk_index, n_chunks, chunk_start, chunk_end - 1
+        )
 
 
 class PSLRtxChunkedVideoCombine(io.ComfyNode):
@@ -151,16 +242,31 @@ class PSLRtxChunkedVideoCombine(io.ComfyNode):
             display_name="RTX Chunked Upscale Video Combine (Memory)",
             category="video/psl",
             description=(
-                "图片 batch 按帧数分片，每片用 RTX Video Super Resolution 等比放大"
-                "（scale by multiplier），逐片写入同一条内存 MP4；全部分片完成后"
-                "可选封装整段音轨，输出官方 VIDEO。每片结束立即释放该片放大缓存"
-                "与显存，适合长视频低内存放大。"
+                "图片 batch 按帧数分片，每片先用 RTX Video Frame Generation 在源分辨率插帧，"
+                "再用 RTX Video Super Resolution 等比放大（scale by multiplier），逐片写入"
+                "同一条内存 MP4；全部分片完成后可选封装整段音轨，输出官方 VIDEO。插帧结果"
+                "不落地、每片结束立即释放该片缓存与显存，适合长视频低内存插帧放大。"
             ),
             inputs=[
                 io.Image.Input("images", tooltip="视频帧 [N,H,W,C]，float32 [0,1]。4 通道时 alpha 会被丢弃（H.264 不支持透明）。"),
                 io.Audio.Input("audio", optional=True, tooltip="可选整段音轨：全部分片合成后统一编码为 AAC 封装（apad + shortest 对齐）。"),
-                io.Float.Input("fps", default=30.0, min=1.0, max=240.0, step=0.01, tooltip="输入/输出帧率。"),
-                io.Int.Input("frames_per_chunk", default=16, min=1, max=4096, step=1, tooltip="每片帧数：越小瞬时内存/显存越低；每片处理完即释放该片放大缓存。"),
+                io.DynamicCombo.Input(
+                    "generation_type",
+                    tooltip="插帧方式：按倍数均匀插帧，或在每对相邻帧之间的指定时间点插一帧。",
+                    options=[
+                        io.DynamicCombo.Option(_FG_TYPE_MULTIPLIER, [
+                            io.Int.Input("multiplier", default=2, min=1, max=16, step=1, tooltip="输出帧率倍数。1 = 不插帧（跳过插帧步骤）。"),
+                        ]),
+                        io.DynamicCombo.Option(_FG_TYPE_TIMESTEP, [
+                            io.Float.Input("timestep", default=0.5, min=0.01, max=0.99, step=0.01, tooltip="生成帧在每对相邻输入帧之间的位置（输出帧率 ×2）。"),
+                        ]),
+                    ],
+                ),
+                io.Combo.Input("mode", options=_FG_MODE_OPTIONS, default="HIGH", tooltip="插帧质量档位。"),
+                io.Boolean.Input("automatic_shot_change_detection", default=True, tooltip="自动检测镜头切换。"),
+                io.Boolean.Input("shot_change", default=False, tooltip="把每一对输入都当作镜头切换。只处理单独一对帧时有用。"),
+                io.Float.Input("fps", default=30.0, min=1.0, max=240.0, step=0.01, tooltip="输入帧率。输出帧率 = fps × 倍数（specific timestep 固定 ×2）。"),
+                io.Int.Input("frames_per_chunk", default=16, min=1, max=4096, step=1, tooltip="每片的输入帧数：越小瞬时内存/显存越低；每片处理完即释放该片缓存。分片边界的帧对照常插帧，不会丢帧。"),
                 io.Float.Input("scale", default=1.5, min=1.0, max=4.0, step=0.01, tooltip="等比放大倍数（scale by multiplier）；DENOISE/DEBLUR 质量档保持原分辨率、忽略此值。"),
                 io.Combo.Input(
                     "quality",
@@ -168,12 +274,12 @@ class PSLRtxChunkedVideoCombine(io.ComfyNode):
                     default="ULTRA",
                     tooltip="VSR 模型档位；DENOISE/DEBLUR 档在原分辨率处理。",
                 ),
-                io.Float.Input("strength", default=1.0, min=0.0, max=1.0, step=0.01, tooltip="效果强度。"),
+                io.Float.Input("strength", default=1.0, min=0.0, max=1.0, step=0.01, tooltip="放大效果强度。"),
                 io.Combo.Input(
                     "image_encoding",
                     options=list(_IMAGE_ENCODINGS),
                     default=_ENCODING_RGB8,
-                    tooltip="SDK 像素编码：10-bit 保留更高精度（不负责 SDR→HDR 转换）。",
+                    tooltip="SDK 像素编码，插帧与放大共用：10-bit 保留更高精度（不负责 SDR→HDR 转换）。",
                 ),
                 io.Combo.Input(
                     "format",
@@ -198,13 +304,14 @@ class PSLRtxChunkedVideoCombine(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, images: torch.Tensor, fps: float, frames_per_chunk: int,
-                scale: float, quality: str, strength: float, image_encoding: str,
-                format: str, pix_fmt: str, bitrate: int, megabit: bool,
+    def execute(cls, images: torch.Tensor, generation_type: dict, mode: str,
+                automatic_shot_change_detection: bool, shot_change: bool,
+                fps: float, frames_per_chunk: int, scale: float, quality: str, strength: float,
+                image_encoding: str, format: str, pix_fmt: str, bitrate: int, megabit: bool,
                 crf: int, preset: str, audio: dict = None) -> io.NodeOutput:
         if nvvfx is None:
             raise RuntimeError(
-                f"nvvfx 未安装（{_VSR_IMPORT_ERROR}）：RTX Video Super Resolution 需要 nvvfx 与 NVIDIA RTX GPU"
+                f"nvvfx 未安装（{_VSR_IMPORT_ERROR}）：RTX Video Effects 需要 nvvfx 与 NVIDIA RTX GPU"
             )
         if images.dim() != 4 or images.shape[0] == 0:
             raise ValueError(f"images 应为非空 [N,H,W,C] 张量，实际 shape={tuple(images.shape)}")
@@ -221,8 +328,15 @@ class PSLRtxChunkedVideoCombine(io.ComfyNode):
             raise ValueError(f"scale 应在 [1.0, 4.0] 内，实际为 {scale}")
         if quality not in _VSR_QUALITY_OPTIONS:
             raise ValueError(f"未知 quality：{quality}，可选：{_VSR_QUALITY_OPTIONS}")
+        if mode not in _FG_MODE_OPTIONS:
+            raise ValueError(f"未知 mode：{mode}，可选：{_FG_MODE_OPTIONS}")
         if image_encoding not in _IMAGE_ENCODINGS:
             raise ValueError(f"未知 image_encoding：{image_encoding}，可选：{list(_IMAGE_ENCODINGS)}")
+        generated_per_pair, frame_multiplier, timestep = _resolve_generation(generation_type)
+        # 单帧没有可插的帧对；与 RTXVideoFrameGeneration 一致，直接原样输出
+        interpolate = generated_per_pair > 0 and n_frames > 1
+        out_fps = fps * frame_multiplier
+        out_frames = n_frames + (n_frames - 1) * generated_per_pair if interpolate else n_frames
 
         if quality.startswith(("DENOISE_", "DEBLUR_")):
             out_w, out_h = width, height
@@ -239,7 +353,7 @@ class PSLRtxChunkedVideoCombine(io.ComfyNode):
         tmp_audio = None
         started = time.perf_counter()
         try:
-            args = _build_input_args(out_w, out_h, fps, 3)
+            args = _build_input_args(out_w, out_h, out_fps, 3)
             if audio is not None:
                 tmp_audio, sample_rate, n_channels = _write_audio_raw(
                     audio, folder_paths.get_temp_directory()
@@ -252,62 +366,60 @@ class PSLRtxChunkedVideoCombine(io.ComfyNode):
             if audio is not None:
                 args += [
                     "-c:a", "aac",
-                    "-af", f"apad=whole_dur={n_frames / fps + 1}",
+                    "-af", f"apad=whole_dur={out_frames / out_fps + 1}",
                     "-shortest",
                 ]
             args += ["-movflags", "+frag_keyframe+empty_moov", "-f", "mp4", "pipe:1"]
 
             proc, readers, out_buf, err_buf = _start_encoder(args)
-            pbar = comfy.utils.ProgressBar(n_frames)
+            pbar = comfy.utils.ProgressBar(out_frames)
             device, device_index = _effect_device()
             hop_frames = max(1, _MAX_BATCH_PIXELS // (out_w * out_h))
-            n_chunks = (n_frames + frames_per_chunk - 1) // frames_per_chunk
+            sdk_encoding = nvvfx.ImageEncoding.RGB10A2 if image_encoding == _ENCODING_RGB10A2 else nvvfx.ImageEncoding.RGB8
             logger.info(
-                "RTX 分片放大开始：%d 帧 %dx%d → %dx%d，每片 %d 帧（共 %d 片），quality=%s，scale=%.2f",
-                n_frames, width, height, out_w, out_h, frames_per_chunk, n_chunks, quality, scale,
+                "RTX 分片插帧放大开始：%d 帧 %dx%d → %d 帧 %dx%d @ %.2g fps，每片 %d 输入帧（共 %d 片），"
+                "插帧=%s，quality=%s，scale=%.2f",
+                n_frames, width, height, out_frames, out_w, out_h, out_fps, frames_per_chunk,
+                (n_frames + frames_per_chunk - 1) // frames_per_chunk,
+                "x%d (%s)" % (frame_multiplier, mode) if interpolate else "关闭",
+                quality, scale,
             )
 
-            with torch.cuda.device(device), nvvfx.VideoSuperRes(
-                quality=nvvfx.QualityLevel[quality],
-                strength=strength,
-                device=device_index,
-                image_encoding=nvvfx.ImageEncoding.RGB10A2 if image_encoding == _ENCODING_RGB10A2 else nvvfx.ImageEncoding.RGB8,
-            ) as effect:
-                effect.output_width = out_w
-                effect.output_height = out_h
-                effect.load()
+            with torch.cuda.device(device), contextlib.ExitStack() as effects:
+                vsr = effects.enter_context(nvvfx.VideoSuperRes(
+                    quality=nvvfx.QualityLevel[quality],
+                    strength=strength,
+                    device=device_index,
+                    image_encoding=sdk_encoding,
+                ))
+                vsr.output_width = out_w
+                vsr.output_height = out_h
+                vsr.load()
 
-                for chunk_index, chunk_start in enumerate(
-                    range(0, n_frames, frames_per_chunk), start=1
-                ):
-                    chunk_end = min(chunk_start + frames_per_chunk, n_frames)
-                    comfy.model_management.throw_exception_if_processing_interrupted()
-                    for hop_start in range(chunk_start, chunk_end, hop_frames):
-                        batch = images[hop_start:min(hop_start + hop_frames, chunk_end)].to(
-                            device=device, dtype=torch.float32
-                        )
-                        if image_encoding == _ENCODING_RGB10A2:
-                            prepared = _pack_rgb10a2(batch)  # [b,H,W] uint32
-                        else:
-                            prepared = batch.movedim(-1, 1).contiguous()  # [b,3,H,W]
-                        for frame in prepared:
-                            proc.stdin.write(_effect_frame_bytes(effect, frame, image_encoding))
-                            pbar.update(1)
-                        del frame, prepared, batch
-                    # 该分片已全部编码进同一条 ffmpeg 管道：释放放大中转与显存
-                    gc.collect()
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                    logger.debug(
-                        "分片 %d/%d 完成：帧 %d-%d", chunk_index, n_chunks, chunk_start, chunk_end - 1
-                    )
+                frame_gen = None
+                if interpolate:
+                    frame_gen = effects.enter_context(nvvfx.VideoFrameGeneration(
+                        mode=nvvfx.VideoFrameGeneration.Mode[mode],
+                        automatic_shot_change_detection_enabled=automatic_shot_change_detection,
+                        device=device_index,
+                        image_encoding=sdk_encoding,
+                    ))
+                    frame_gen.input_width = width
+                    frame_gen.input_height = height
+                    frame_gen.frame_multiplier = frame_multiplier
+                    frame_gen.load()
+
+                _encode_frames(
+                    images, frames_per_chunk, hop_frames, device, image_encoding, vsr, frame_gen,
+                    generated_per_pair, timestep, shot_change, proc.stdin.write, pbar,
+                )
 
             proc.stdin.flush()
             proc.stdin.close()
             out_buf = _finish_encoder(proc, readers, out_buf, err_buf, args)
             logger.info(
-                "RTX 分片放大完成：%d 帧 → %dx%d，用时 %.1fs，视频 %.1f MB",
-                n_frames, out_w, out_h, time.perf_counter() - started,
+                "RTX 分片插帧放大完成：%d 帧 → %d 帧 %dx%d，用时 %.1fs，视频 %.1f MB",
+                n_frames, out_frames, out_w, out_h, time.perf_counter() - started,
                 out_buf.getbuffer().nbytes / 1e6,
             )
             return io.NodeOutput(InputImpl.VideoFromFile(out_buf))
