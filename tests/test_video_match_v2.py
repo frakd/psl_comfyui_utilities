@@ -36,6 +36,7 @@ _WORKFLOW_DEFAULTS = {
     "cross_channel": 0.10,
     "cdf_max_shift": 0.08,
     "cdf_chroma_guard": 0.90,
+    "overlap_frames": 0,
 }
 
 
@@ -370,6 +371,79 @@ def test_stable_anchor_cross_channel_has_effect():
     assert not torch.equal(low, high)
 
 
+def _seam_target(gains, noise=0.005, seed=5):
+    torch.manual_seed(seed)
+    frames = torch.stack([_SCENE * m for m in gains])
+    return (frames + torch.randn(frames.shape) * noise).clamp(0, 1)
+
+
+def _mean_l(frame):
+    return float(_TO_SPACE(frame)[..., 0].mean())
+
+
+def test_seam_mode_in_schema():
+    schema = {item.id: item.as_dict() for item in Node.GET_SCHEMA().inputs}
+
+    assert "seam" in schema["stat_mode"]["options"]
+    assert schema["overlap_frames"]["default"] == 0
+
+
+def test_seam_takes_overlap_from_reference():
+    torch.manual_seed(2)
+    reference = _video(8)
+    target = torch.cat([reference[-4:] * 0.9, _video(6)])
+
+    out = _run(reference, target, stat_mode="seam", overlap_frames=4)
+
+    assert out.shape == (18, _H, _W, 3)
+    assert torch.equal(out[:8], reference)
+    assert torch.equal(out[8:12], reference[-4:])
+
+
+def test_seam_smooths_exposure_spike_then_hands_back():
+    reference = _video(10)
+    target = _seam_target([1.08, 0.96, 0.95] + [0.95] * 9)
+
+    out = _run(reference, target, stat_mode="seam", fade_out=6)
+    tail = out[10:]
+
+    ref_l = _mean_l(reference[-1])
+    raw_l = [_mean_l(f) for f in target]
+    assert abs(raw_l[0] - ref_l) >= 0.02 and abs(raw_l[1] - raw_l[0]) >= 0.02
+    assert abs(_mean_l(tail[0]) - ref_l) < 0.003
+    curve = [ref_l] + [_mean_l(f) for f in tail[:6]]
+    # 输出 = 原始值与目标电平曲线按 smoothstep 权重混合, 形状接近 1-(1-s)^2,
+    # fade_out=6 时最大单步约 0.31 倍电平差
+    max_slope = 0.35 * abs(ref_l - raw_l[-1])
+    assert max(abs(b - a) for a, b in zip(curve, curve[1:])) < max_slope
+    assert torch.equal(tail[6:], target[6:])
+
+
+def test_seam_leaves_hard_cut_alone():
+    reference = _video(6)
+    target = _seam_target([0.5] * 8)
+
+    out = _run(reference, target, stat_mode="seam")
+
+    assert torch.equal(out[6:], target)
+
+
+def test_seam_matches_fine_texture_energy():
+    reference = _video(6)
+    target = _seam_target([1.0] * 6, noise=0.015)
+
+    out = _run(reference, target, stat_mode="seam", fade_out=8)
+    ref_y = reference[-1] @ torch.tensor([0.2126, 0.7152, 0.0722])
+    ref_l = _TO_SPACE(reference[-1])[..., 0]
+
+    def ratios(frame):
+        return Node._band_ratio(ref_y, frame @ torch.tensor([0.2126, 0.7152, 0.0722]), ref_l,
+                                _TO_SPACE(frame)[..., 0])[0]
+
+    assert ratios(target[0])[0] < 0.93
+    assert all(abs(r - 1.0) < 0.1 for r in ratios(out[6]))
+
+
 if __name__ == "__main__":
     test_schema_defaults_match_workflow()
     test_execute_preserves_reference_prefix()
@@ -393,4 +467,9 @@ if __name__ == "__main__":
     test_seam_rule_uses_reference_end()
     test_stable_anchor_uses_seam_local_target_anchor()
     test_stable_anchor_cross_channel_has_effect()
+    test_seam_mode_in_schema()
+    test_seam_takes_overlap_from_reference()
+    test_seam_smooths_exposure_spike_then_hands_back()
+    test_seam_leaves_hard_cut_alone()
+    test_seam_matches_fine_texture_energy()
     print("video match v2 tests passed")
