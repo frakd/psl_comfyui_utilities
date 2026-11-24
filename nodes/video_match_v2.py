@@ -40,6 +40,8 @@ cross_channel=0.10, cdf_max_shift=0.08, cdf_chroma_guard=0.90）。
 新增 seam 模式 (分段续写的接缝专用):
 - 适用场景: 上一段末尾 N 帧作为下一段的开头锚定帧, 拼接时重叠区取上一段、
   从接缝起用下一段。模型的续帧会在接缝处留下明度尖峰与纹理能量突变;
+- overlap_frames=N: 输出的重叠区只保留参考帧, 目标开头 N 帧剔除, 输出即为
+  合并好的成片; 参考长度必须不小于 N;
 - 接缝电平 = 参考末尾 3 帧明度中位数; 本段自然电平 = 跳过前 3 帧瞬态后的中位数;
   每帧只做全局明度平移 (亮部按 highlight_protect 收滚), 输出电平从接缝电平出发,
   在 fade_out 帧内按 smoothstep 权重混合回原始值, 之后不再改动;
@@ -251,7 +253,8 @@ class PSLAdvancedVideoMatchV2(io.ComfyNode):
                     max=256,
                     tooltip=(
                         "seam 模式: 目标视频开头有多少帧与参考视频末尾重叠 (接缝位置)。"
-                        "这些帧在输出中一律取参考视频的对应帧"
+                        "这些帧只用于定位接缝并测量纹理能量, 不会出现在输出里"
+                        "(重叠区已经包含在参考帧中); 不能大于参考帧数"
                     ),
                 ),
             ],
@@ -745,12 +748,14 @@ class PSLAdvancedVideoMatchV2(io.ComfyNode):
         intensity = float(intensity)
 
         seam = max(0, min(int(overlap_frames), B))
-        # 重叠区以上一段为准: 它是同坐标的真值, 目标对它的重绘带过曝
-        replace = min(seam, ref_n)
-        output = torch.empty(ref_n + B, H, W, 3, dtype=ref.dtype, device=ref.device)
+        if seam > ref_n:
+            raise ValueError(
+                f"overlap_frames ({seam}) exceeds reference length ({ref_n}); the overlap "
+                "frames are taken from the reference and must be present there"
+            )
+        # 重叠区已包含在参考帧里, 输出只保留参考 + 接缝之后的目标帧
+        output = torch.empty(ref_n + B - seam, H, W, 3, dtype=ref.dtype, device=ref.device)
         output[:ref_n] = ref
-        output[ref_n:ref_n + replace] = ref[ref_n - replace:]
-        output[ref_n + replace:ref_n + seam] = vid[replace:seam]
 
         n = B - seam
         if n == 0:
@@ -768,7 +773,7 @@ class PSLAdvancedVideoMatchV2(io.ComfyNode):
         if float((raw[0] - t_ref).abs()) > _SEAM_CUT_DL:
             print(f"[PSL V2] seam: discontinuity {float(raw[0] - t_ref):+.3f} exceeds "
                   f"{_SEAM_CUT_DL}, target left unchanged")
-            output[ref_n + seam:] = vid[seam:]
+            output[ref_n:] = vid[seam:]
             return output
 
         t = torch.arange(n, dtype=torch.float32)
@@ -811,17 +816,16 @@ class PSLAdvancedVideoMatchV2(io.ComfyNode):
             return cls._band_gain(out, g1, g2, luma_w).cpu()
 
         for j, out in enumerate(pending):
-            output[ref_n + seam + j] = finish(out, j)
+            output[ref_n + j] = finish(out, j)
 
         # 2. 其余帧: 过渡窗口之外的直接拷贝
-        for i in range(seam + measure_n, B):
-            cur = i - seam
+        for cur in range(measure_n, n):
             if float(shift[cur].abs()) <= 1e-6 and float(w[cur]) <= 1e-6:
-                output[ref_n + i] = vid[i]
+                output[ref_n + cur] = vid[seam + cur]
                 continue
-            out = cls._tone_shift(vid[i].to(device), shift[cur], highlight_protect,
+            out = cls._tone_shift(vid[seam + cur].to(device), shift[cur], highlight_protect,
                                   to_space, from_space)
-            output[ref_n + i] = finish(out, cur)
+            output[ref_n + cur] = finish(out, cur)
 
         print(
             f"[PSL V2] seam={seam} n={n} ramp={int(fade_out)} refL={t_ref:.3f} "

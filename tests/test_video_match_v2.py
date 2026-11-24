@@ -388,16 +388,27 @@ def test_seam_mode_in_schema():
     assert schema["overlap_frames"]["default"] == 0
 
 
-def test_seam_takes_overlap_from_reference():
+def test_seam_drops_overlap_frames():
     torch.manual_seed(2)
     reference = _video(8)
     target = torch.cat([reference[-4:] * 0.9, _video(6)])
 
     out = _run(reference, target, stat_mode="seam", overlap_frames=4)
 
-    assert out.shape == (18, _H, _W, 3)
+    # 重叠区已在参考帧里, 输出只保留参考 + 接缝之后的目标帧
+    assert out.shape == (8 + 10 - 4, _H, _W, 3)
     assert torch.equal(out[:8], reference)
-    assert torch.equal(out[8:12], reference[-4:])
+
+
+def test_seam_rejects_overlap_longer_than_reference():
+    reference = _video(4)
+    target = _video(10)
+    try:
+        _run(reference, target, stat_mode="seam", overlap_frames=6)
+    except ValueError as error:
+        assert "overlap_frames" in str(error)
+    else:
+        raise AssertionError("overlap longer than reference was silently accepted")
 
 
 def test_seam_smooths_exposure_spike_then_hands_back():
@@ -468,7 +479,8 @@ if __name__ == "__main__":
     test_stable_anchor_uses_seam_local_target_anchor()
     test_stable_anchor_cross_channel_has_effect()
     test_seam_mode_in_schema()
-    test_seam_takes_overlap_from_reference()
+    test_seam_drops_overlap_frames()
+    test_seam_rejects_overlap_longer_than_reference()
     test_seam_smooths_exposure_spike_then_hands_back()
     test_seam_leaves_hard_cut_alone()
     test_seam_matches_fine_texture_energy()
