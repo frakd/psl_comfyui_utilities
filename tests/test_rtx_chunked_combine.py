@@ -122,20 +122,23 @@ def _reference(n, generated, timestep=None):
     return sequence
 
 
-def _run(n, frames_per_chunk, hop_frames, encoding, generated, timestep=None, shot_change=False):
+def _run(n, frames_per_chunk, hop_frames, encoding, generated, timestep=None, shot_change=False,
+         upscale=True):
     images = _source_frames(n, encoding)
-    vsr = FakeVSR()
+    original = images.clone()
+    vsr = FakeVSR() if upscale else None
     frame_gen = FakeFrameGen(encoding) if generated else None
     writer, pbar = Writer(), ProgressBar()
-    release = mock.Mock()
-    with mock.patch.object(module.gc, "collect", release), \
-            mock.patch.object(module.torch.cuda, "empty_cache", mock.Mock()), \
-            mock.patch.object(module.torch.cuda, "is_available", lambda: False):
+    gc_collect, empty_cache = mock.Mock(), mock.Mock()
+    with mock.patch.object(module.gc, "collect", gc_collect), \
+            mock.patch.object(module.torch.cuda, "empty_cache", empty_cache), \
+            mock.patch.object(module.torch.cuda, "is_available", lambda: True):
         module._encode_frames(
             images, frames_per_chunk, hop_frames, torch.device("cpu"), encoding, vsr, frame_gen,
             generated, timestep, shot_change, writer.write, pbar,
         )
-    return vsr, frame_gen, writer, pbar, release.call_count
+    assert torch.equal(images, original), "输入帧在处理中被改写（跳过放大时必须非原地量化）"
+    return vsr, frame_gen, writer, pbar, empty_cache.call_count, gc_collect.call_count
 
 
 def _decoded(writer):
@@ -145,41 +148,44 @@ def _decoded(writer):
 
 
 def test_output_order_is_chunk_invariant():
-    """判决性检查：任何分片/批次切法下，输出帧序都与不分片的参考序列逐帧相同。"""
+    """判决性检查：任何分片/批次切法、放大或不放大下，输出帧序都与不分片的参考序列逐帧相同。"""
     cases = 0
     for encoding in (RGB8, RGB10A2):
         for n in (1, 2, 5, 13):
             for frames_per_chunk in (1, 2, 3, 16):
                 for hop_frames in (1, 2, 5):
                     for generated in (0, 1, 2, 4):
-                        vsr, frame_gen, writer, pbar, releases = _run(
-                            n, frames_per_chunk, hop_frames, encoding, generated
-                        )
-                        expected = _reference(n, generated)
-                        assert _decoded(writer) == expected, (
-                            encoding, n, frames_per_chunk, hop_frames, generated, _decoded(writer)
-                        )
-                        assert vsr.calls == len(expected)
-                        assert writer.writes == len(expected)
-                        assert pbar.total == len(expected)
-                        assert releases == (n + frames_per_chunk - 1) // frames_per_chunk
-                        if generated:
-                            pairs = [
-                                ((i, i, i), (i + 1, i + 1, i + 1), step, False)
-                                for i in range(n - 1)
-                                for step in range(1, generated + 1)
-                            ]
-                            assert frame_gen.calls == pairs, (n, frames_per_chunk, generated)
-                        else:
-                            assert frame_gen is None
-                        cases += 1
+                        for upscale in (True, False):
+                            vsr, frame_gen, writer, pbar, releases, gc_calls = _run(
+                                n, frames_per_chunk, hop_frames, encoding, generated, upscale=upscale
+                            )
+                            expected = _reference(n, generated)
+                            context = (encoding, n, frames_per_chunk, hop_frames, generated, upscale)
+                            assert _decoded(writer) == expected, (context, _decoded(writer))
+                            assert writer.writes == len(expected) and pbar.total == len(expected), context
+                            assert releases == (n + frames_per_chunk - 1) // frames_per_chunk, context
+                            assert gc_calls == 0, "分片末尾不应再调用 gc.collect"
+                            if upscale:
+                                assert vsr.calls == len(expected), context
+                            else:
+                                assert vsr is None, context
+                            if generated:
+                                pairs = [
+                                    ((i, i, i), (i + 1, i + 1, i + 1), step, False)
+                                    for i in range(n - 1)
+                                    for step in range(1, generated + 1)
+                                ]
+                                assert frame_gen.calls == pairs, (context, frame_gen.calls)
+                            else:
+                                assert frame_gen is None
+                            cases += 1
     print("output order checked in %d configurations" % cases)
 
 
 def test_boundary_pair_is_interpolated_once_per_chunk_seam():
     """每个分片接缝 (上一片末帧, 本片首帧) 必须恰好生成 generated 帧，不多不少。"""
     n, frames_per_chunk, generated = 9, 2, 3
-    _, frame_gen, writer, _, _ = _run(n, frames_per_chunk, 1, RGB8, generated)
+    _, frame_gen, writer, _, _, _ = _run(n, frames_per_chunk, 1, RGB8, generated)
     for seam in range(frames_per_chunk, n, frames_per_chunk):
         seam_calls = [c for c in frame_gen.calls if c[0][0] == seam - 1 and c[1][0] == seam]
         assert [c[2] for c in seam_calls] == [1, 2, generated], seam
@@ -188,7 +194,7 @@ def test_boundary_pair_is_interpolated_once_per_chunk_seam():
 
 def test_timestep_mode_and_shot_change_flag():
     n, frames_per_chunk = 7, 3
-    _, frame_gen, writer, _, _ = _run(n, frames_per_chunk, 2, RGB10A2, 1, timestep=0.25, shot_change=True)
+    _, frame_gen, writer, _, _, _ = _run(n, frames_per_chunk, 2, RGB10A2, 1, timestep=0.25, shot_change=True)
     assert _decoded(writer) == _reference(n, 1, timestep=0.25)
     assert [c[2] for c in frame_gen.calls] == [0.25] * (n - 1)
     assert all(c[3] is True for c in frame_gen.calls), "shot_change 没有透传给插帧引擎"
@@ -212,6 +218,14 @@ def test_resolve_generation():
             pass
         else:
             raise AssertionError(f"应当报错：{bad}")
+
+
+def test_scale_one_bypass_rules():
+    assert module._bypasses_upscale(1.0, "ULTRA") is True
+    assert module._bypasses_upscale(1.5, "ULTRA") is False
+    # 这两档本身就是在原分辨率上做处理，是功能本身，不能被 scale=1 跳过
+    assert module._bypasses_upscale(1.0, "DENOISE_ULTRA") is False
+    assert module._bypasses_upscale(1.0, "DEBLUR_HIGH") is False
 
 
 def test_rgb24_quantization_matches_original_formula():
@@ -251,6 +265,7 @@ if __name__ == "__main__":
     test_boundary_pair_is_interpolated_once_per_chunk_seam()
     test_timestep_mode_and_shot_change_flag()
     test_resolve_generation()
+    test_scale_one_bypass_rules()
     test_rgb24_quantization_matches_original_formula()
     test_schema_puts_interpolation_inputs_first()
     print("rtx chunked combine tests passed")
