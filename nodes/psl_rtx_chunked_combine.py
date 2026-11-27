@@ -324,6 +324,10 @@ class PSLRtxChunkedVideoCombine(io.ComfyNode):
                 io.Boolean.Input("megabit", default=True, tooltip="True 时码率单位为 Mbps，False 为 Kbps；仅 nvenc 格式使用。"),
                 io.Int.Input("crf", default=19, min=0, max=51, step=1, tooltip="恒定质量因子，仅 h264-mp4 软编使用。"),
                 io.Combo.Input("preset", options=_PRESET_CHOICES, default="medium", tooltip="x264 速度/压缩比预设，仅 h264-mp4 软编使用。"),
+                io.String.Input(
+                    "ffmpeg_path", default="",
+                    tooltip="自定义 ffmpeg 可执行文件或其所在目录，可留空。查找顺序：PATH → imageio-ffmpeg 内置二进制 → 此路径。",
+                ),
             ],
             outputs=[
                 io.Video.Output(display_name="video", tooltip="内存中的 MP4 视频（fragmented 容器，PyAV/官方节点完全兼容）。"),
@@ -335,7 +339,8 @@ class PSLRtxChunkedVideoCombine(io.ComfyNode):
                 automatic_shot_change_detection: bool, shot_change: bool,
                 fps: float, frames_per_chunk: int, scale: float, quality: str, strength: float,
                 image_encoding: str, format: str, pix_fmt: str, bitrate: int, megabit: bool,
-                crf: int, preset: str, audio: dict = None) -> io.NodeOutput:
+                crf: int, preset: str, audio: dict = None,
+                ffmpeg_path: str = "") -> io.NodeOutput:
         if images.dim() != 4 or images.shape[0] == 0:
             raise ValueError(f"images 应为非空 [N,H,W,C] 张量，实际 shape={tuple(images.shape)}")
         n_frames, height, width, channels = images.shape
@@ -381,7 +386,7 @@ class PSLRtxChunkedVideoCombine(io.ComfyNode):
         tmp_audio = None
         started = time.perf_counter()
         try:
-            args = _build_input_args(out_w, out_h, out_fps, 3)
+            args = _build_input_args(out_w, out_h, out_fps, 3, ffmpeg_path)
             if audio is not None:
                 tmp_audio, sample_rate, n_channels = _write_audio_raw(
                     audio, folder_paths.get_temp_directory()

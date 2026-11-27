@@ -25,9 +25,12 @@ PSLVideoCombineMemory（Video Combine (Memory)）：
 会持有引用；长会话多段拼接时注意内存余量。
 """
 
+import glob
+import importlib.util
 import logging
 import os
 import queue
+import re
 import shutil
 import subprocess
 import threading
@@ -56,20 +59,55 @@ _PRESET_CHOICES = ["medium", "ultrafast", "superfast", "veryfast", "faster", "fa
 # 避免 sRGB→BT.709 的 gamma 漂移（YouTube 等平台按 full BT.709 解读）。
 _FAKE_TRC = "bt709"
 
-_FFMPEG_PATH = None
+# 按自定义路径分别缓存解析结果，空串代表未自定义时的默认查找结果。
+_FFMPEG_CACHE = {}
 
 
-def _ffmpeg() -> str:
-    """定位 ffmpeg（本机 full build 在 PATH 上），结果缓存。"""
-    global _FFMPEG_PATH
-    if _FFMPEG_PATH is None:
-        found = shutil.which("ffmpeg")
-        if not found:
-            raise RuntimeError(
-                "未找到 ffmpeg：请确认已安装并在 PATH 中（本节点依赖外部 ffmpeg 子进程编码）"
-            )
-        _FFMPEG_PATH = found
-    return _FFMPEG_PATH
+def _find_imageio_ffmpeg() -> str | None:
+    """探测 imageio-ffmpeg 自带的二进制；不走 get_ffmpeg_exe()，避免缺失时触发下载。"""
+    spec = importlib.util.find_spec("imageio_ffmpeg")
+    if spec is None or not spec.origin:
+        return None
+    binaries = os.path.join(os.path.dirname(spec.origin), "binaries")
+    candidates = [
+        path for path in glob.glob(os.path.join(binaries, "ffmpeg-*"))
+        if os.path.isfile(path) and (os.name != "nt" or path.lower().endswith(".exe"))
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda path: [int(n) for n in re.findall(r"\d+", os.path.basename(path))])
+
+
+def _probe_ffmpeg_exe(path: str) -> str | None:
+    """自定义路径 → 可执行文件；传目录时在目录下找 ffmpeg(.exe)。"""
+    candidate = os.path.expanduser(os.path.expandvars(path.strip().strip('"')))
+    if not candidate:
+        return None
+    if os.path.isdir(candidate):
+        candidate = os.path.join(candidate, "ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    return candidate if os.path.isfile(candidate) else None
+
+
+def _ffmpeg(custom_path: str = "") -> str:
+    """定位 ffmpeg：PATH → imageio-ffmpeg 内置 → 节点自定义路径，结果按自定义路径缓存。"""
+    key = (custom_path or "").strip()
+    if key in _FFMPEG_CACHE:
+        return _FFMPEG_CACHE[key]
+    found = shutil.which("ffmpeg") or _find_imageio_ffmpeg()
+    if found is None and key:
+        found = _probe_ffmpeg_exe(key)
+        if found is None:
+            logger.warning("节点自定义的 ffmpeg 路径不可用：%s", key)
+    if found is None:
+        tried = "PATH、imageio-ffmpeg 内置二进制"
+        if key:
+            tried += f"、自定义路径 {key}"
+        raise RuntimeError(
+            f"未找到可用的 ffmpeg（已尝试：{tried}）：请安装 ffmpeg 并加入 PATH，"
+            "或在节点 ffmpeg_path 填写可执行文件或其所在目录"
+        )
+    _FFMPEG_CACHE[key] = found
+    return found
 
 
 def _frame_bytes(tensor: torch.Tensor) -> bytes:
@@ -201,10 +239,11 @@ def _encode_to_memory(args: list, images, total_frames: int, pbar) -> BytesIO:
     return out_buf
 
 
-def _build_input_args(width: int, height: int, fps: float, channels: int) -> list:
+def _build_input_args(width: int, height: int, fps: float, channels: int,
+                      ffmpeg_path: str = "") -> list:
     """ffmpeg 输入侧参数（rawvideo 裸帧，sRGB 谎报 BT.709，逐项对齐 VHS）。"""
     return [
-        _ffmpeg(), "-v", "error",
+        _ffmpeg(ffmpeg_path), "-v", "error",
         "-f", "rawvideo", "-pix_fmt", "rgba" if channels == 4 else "rgb24",
         "-color_range", "pc", "-colorspace", "rgb", "-color_primaries", "bt709",
         "-color_trc", _FAKE_TRC,
@@ -287,13 +326,18 @@ class PSLVideoCombineMemory(io.ComfyNode):
                 io.Boolean.Input("megabit", default=True, tooltip="True 时码率单位为 Mbps，False 为 Kbps；仅 nvenc 格式使用。"),
                 io.Int.Input("crf", default=19, min=0, max=51, step=1, tooltip="恒定质量因子，仅 h264-mp4 软编使用。"),
                 io.Combo.Input("preset", options=_PRESET_CHOICES, default="medium", tooltip="x264 速度/压缩比预设，仅 h264-mp4 软编使用。"),
+                io.String.Input(
+                    "ffmpeg_path", default="",
+                    tooltip="自定义 ffmpeg 可执行文件或其所在目录，可留空。查找顺序：PATH → imageio-ffmpeg 内置二进制 → 此路径。",
+                ),
             ],
             outputs=[io.Video.Output(display_name="video", tooltip="内存中的 MP4 视频（fragmented 容器，PyAV/官方节点完全兼容）。")],
         )
 
     @classmethod
     def execute(cls, images, fps, format, bitrate, megabit,
-                audio=None, pix_fmt="yuv420p", crf=19, preset="medium") -> io.NodeOutput:
+                audio=None, pix_fmt="yuv420p", crf=19, preset="medium",
+                ffmpeg_path="") -> io.NodeOutput:
         if images.dim() != 4 or images.shape[0] == 0:
             raise ValueError(f"images 应为非空 [N,H,W,C] 张量，实际 shape={tuple(images.shape)}")
         n_frames, height, width, channels = images.shape
@@ -306,7 +350,7 @@ class PSLVideoCombineMemory(io.ComfyNode):
 
         tmp_audio = None
         try:
-            args = _build_input_args(width, height, fps, channels)
+            args = _build_input_args(width, height, fps, channels, ffmpeg_path)
             if audio is not None:
                 tmp_audio, sample_rate, n_channels = _write_audio_raw(
                     audio, folder_paths.get_temp_directory()

@@ -1,0 +1,162 @@
+"""ffmpeg 解析顺序测试：PATH → imageio-ffmpeg 内置 → 节点自定义路径，不依赖 GPU/nvvfx。
+
+    cd ComfyUI
+    python custom_nodes/psl_comfyui_utilities/tests/test_ffmpeg_resolution.py
+"""
+
+import importlib.util
+import os
+import sys
+import tempfile
+import types
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+COMFY_ROOT = REPO_ROOT.parents[1]
+sys.path.insert(0, str(COMFY_ROOT))
+
+PKG_NAME = "psl_nodes_under_test"
+if PKG_NAME not in sys.modules:
+    package = types.ModuleType(PKG_NAME)
+    package.__path__ = [str(REPO_ROOT / "nodes")]
+    sys.modules[PKG_NAME] = package
+
+
+def _load(name):
+    full_name = f"{PKG_NAME}.{name}"
+    if full_name in sys.modules:
+        return sys.modules[full_name]
+    spec = importlib.util.spec_from_file_location(full_name, REPO_ROOT / "nodes" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[full_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+video_memory = _load("psl_video_memory")
+rtx_module = _load("psl_rtx_chunked_combine")
+
+
+def _reset():
+    video_memory._FFMPEG_CACHE.clear()
+
+
+def test_path_wins_over_imageio_and_custom():
+    _reset()
+    with mock.patch.object(video_memory.shutil, "which", return_value="/tools/ffmpeg") as which, \
+            mock.patch.object(video_memory, "_find_imageio_ffmpeg") as imageio, \
+            mock.patch.object(video_memory, "_probe_ffmpeg_exe") as probe:
+        assert video_memory._ffmpeg("/custom") == "/tools/ffmpeg"
+        which.assert_called_once_with("ffmpeg")
+        imageio.assert_not_called()
+        probe.assert_not_called()
+    _reset()
+
+
+def test_imageio_wins_over_custom_when_path_missing():
+    _reset()
+    imageio_exe = "/pkg/imageio_ffmpeg/binaries/ffmpeg-linux-x86_64-v7.1"
+    with mock.patch.object(video_memory.shutil, "which", return_value=None), \
+            mock.patch.object(video_memory, "_find_imageio_ffmpeg", return_value=imageio_exe), \
+            mock.patch.object(video_memory, "_probe_ffmpeg_exe") as probe:
+        assert video_memory._ffmpeg("/custom") == imageio_exe
+        probe.assert_not_called()
+    _reset()
+
+
+def test_custom_path_used_last_and_accepts_dir_file_and_quotes():
+    exe_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = os.path.join(tmp, exe_name)
+        Path(exe).write_text("")
+        with mock.patch.object(video_memory.shutil, "which", return_value=None), \
+                mock.patch.object(video_memory, "_find_imageio_ffmpeg", return_value=None):
+            _reset()
+            assert video_memory._ffmpeg(tmp) == exe
+            _reset()
+            assert video_memory._ffmpeg(f'"{exe}"') == exe
+    _reset()
+
+
+def test_custom_dir_without_exe_falls_through_to_error():
+    _reset()
+    with tempfile.TemporaryDirectory() as tmp:
+        with mock.patch.object(video_memory.shutil, "which", return_value=None), \
+                mock.patch.object(video_memory, "_find_imageio_ffmpeg", return_value=None):
+            try:
+                video_memory._ffmpeg(tmp)
+            except RuntimeError as exc:
+                assert tmp in str(exc), str(exc)
+            else:
+                raise AssertionError("目录下没有 ffmpeg 时应当报错")
+    _reset()
+
+
+def test_all_missing_reports_custom_path():
+    _reset()
+    with tempfile.TemporaryDirectory() as tmp:
+        missing = os.path.join(tmp, "no_such_ffmpeg")
+        with mock.patch.object(video_memory.shutil, "which", return_value=None), \
+                mock.patch.object(video_memory, "_find_imageio_ffmpeg", return_value=None):
+            try:
+                video_memory._ffmpeg(missing)
+            except RuntimeError as exc:
+                message = str(exc)
+                assert missing in message and "PATH" in message and "imageio-ffmpeg" in message, message
+            else:
+                raise AssertionError("全部候选都缺失时应当报错")
+    _reset()
+
+
+def test_resolution_is_cached_per_custom_path():
+    _reset()
+    with mock.patch.object(video_memory.shutil, "which", return_value="/tools/ffmpeg") as which:
+        assert video_memory._ffmpeg("   ") == "/tools/ffmpeg"
+        assert video_memory._ffmpeg("") == "/tools/ffmpeg"
+        assert which.call_count == 1, "同一自定义路径（含空白）应命中缓存"
+    _reset()
+
+
+def test_imageio_probe_reads_binaries_dir_and_picks_newest():
+    suffix = ".exe" if os.name == "nt" else ""
+    with tempfile.TemporaryDirectory() as tmp:
+        binaries = Path(tmp) / "imageio_ffmpeg" / "binaries"
+        binaries.mkdir(parents=True)
+        (binaries / "README.md").write_text("")
+        for name in (f"ffmpeg-test-x86_64-v7.1{suffix}", f"ffmpeg-test-x86_64-v10.3{suffix}"):
+            (binaries / name).write_text("")
+        fake_spec = types.SimpleNamespace(origin=str(binaries.parent / "__init__.py"))
+        with mock.patch.object(video_memory.importlib.util, "find_spec", return_value=fake_spec):
+            found = video_memory._find_imageio_ffmpeg()
+        assert found == str(binaries / f"ffmpeg-test-x86_64-v10.3{suffix}"), found
+
+        with mock.patch.object(video_memory.importlib.util, "find_spec", return_value=None):
+            assert video_memory._find_imageio_ffmpeg() is None
+
+
+def test_build_input_args_forwards_custom_path():
+    with mock.patch.object(video_memory, "_ffmpeg", return_value="FFMPEG") as resolver:
+        args = video_memory._build_input_args(64, 48, 30.0, 3, "/custom/ffmpeg")
+    resolver.assert_called_once_with("/custom/ffmpeg")
+    assert args[0] == "FFMPEG" and args[-2:] == ["-i", "-"], args
+
+
+def test_both_nodes_expose_ffmpeg_path_last_with_empty_default():
+    for node in (video_memory.PSLVideoCombineMemory, rtx_module.PSLRtxChunkedVideoCombine):
+        inputs = list(node.GET_SCHEMA().inputs)
+        assert inputs[-1].id == "ffmpeg_path", (node.__name__, [i.id for i in inputs])
+        assert inputs[-1].default == "", (node.__name__, inputs[-1].default)
+
+
+if __name__ == "__main__":
+    test_path_wins_over_imageio_and_custom()
+    test_imageio_wins_over_custom_when_path_missing()
+    test_custom_path_used_last_and_accepts_dir_file_and_quotes()
+    test_custom_dir_without_exe_falls_through_to_error()
+    test_all_missing_reports_custom_path()
+    test_resolution_is_cached_per_custom_path()
+    test_imageio_probe_reads_binaries_dir_and_picks_newest()
+    test_build_input_args_forwards_custom_path()
+    test_both_nodes_expose_ffmpeg_path_last_with_empty_default()
+    print("ffmpeg resolution tests passed")
