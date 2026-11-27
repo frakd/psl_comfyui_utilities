@@ -326,7 +326,7 @@ class PSLRtxChunkedVideoCombine(io.ComfyNode):
                 io.Combo.Input("preset", options=_PRESET_CHOICES, default="medium", tooltip="x264 速度/压缩比预设，仅 h264-mp4 软编使用。"),
                 io.String.Input(
                     "ffmpeg_path", default="",
-                    tooltip="自定义 ffmpeg 可执行文件或其所在目录，可留空。查找顺序：PATH → imageio-ffmpeg 内置二进制 → 此路径。",
+                    tooltip="自定义 ffmpeg 可执行文件或其所在目录，可留空。填写后优先使用；留空或不可用时依次回退 PATH、imageio-ffmpeg 内置二进制。",
                 ),
             ],
             outputs=[

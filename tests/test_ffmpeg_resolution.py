@@ -1,4 +1,4 @@
-"""ffmpeg 解析顺序测试：PATH → imageio-ffmpeg 内置 → 节点自定义路径，不依赖 GPU/nvvfx。
+"""ffmpeg 解析顺序测试：节点自定义路径 → PATH → imageio-ffmpeg 内置，不依赖 GPU/nvvfx。
 
     cd ComfyUI
     python custom_nodes/psl_comfyui_utilities/tests/test_ffmpeg_resolution.py
@@ -42,36 +42,47 @@ def _reset():
     video_memory._FFMPEG_CACHE.clear()
 
 
-def test_path_wins_over_imageio_and_custom():
-    _reset()
-    with mock.patch.object(video_memory.shutil, "which", return_value="/tools/ffmpeg") as which, \
-            mock.patch.object(video_memory, "_find_imageio_ffmpeg") as imageio, \
-            mock.patch.object(video_memory, "_probe_ffmpeg_exe") as probe:
-        assert video_memory._ffmpeg("/custom") == "/tools/ffmpeg"
-        which.assert_called_once_with("ffmpeg")
-        imageio.assert_not_called()
-        probe.assert_not_called()
-    _reset()
-
-
-def test_imageio_wins_over_custom_when_path_missing():
-    _reset()
-    imageio_exe = "/pkg/imageio_ffmpeg/binaries/ffmpeg-linux-x86_64-v7.1"
-    with mock.patch.object(video_memory.shutil, "which", return_value=None), \
-            mock.patch.object(video_memory, "_find_imageio_ffmpeg", return_value=imageio_exe), \
-            mock.patch.object(video_memory, "_probe_ffmpeg_exe") as probe:
-        assert video_memory._ffmpeg("/custom") == imageio_exe
-        probe.assert_not_called()
-    _reset()
-
-
-def test_custom_path_used_last_and_accepts_dir_file_and_quotes():
+def test_custom_wins_over_path_and_imageio():
     exe_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
     with tempfile.TemporaryDirectory() as tmp:
         exe = os.path.join(tmp, exe_name)
         Path(exe).write_text("")
+        _reset()
+        with mock.patch.object(video_memory.shutil, "which", return_value="/tools/ffmpeg") as which, \
+                mock.patch.object(video_memory, "_find_imageio_ffmpeg") as imageio:
+            assert video_memory._ffmpeg(tmp) == exe
+            which.assert_not_called()
+            imageio.assert_not_called()
+    _reset()
+
+
+def test_invalid_custom_falls_back_to_path():
+    _reset()
+    with tempfile.TemporaryDirectory() as tmp:
+        with mock.patch.object(video_memory.shutil, "which", return_value="/tools/ffmpeg"), \
+                mock.patch.object(video_memory, "_find_imageio_ffmpeg") as imageio:
+            assert video_memory._ffmpeg(os.path.join(tmp, "missing_ffmpeg")) == "/tools/ffmpeg"
+            imageio.assert_not_called()
+    _reset()
+
+
+def test_falls_back_to_imageio_when_path_missing():
+    _reset()
+    imageio_exe = "/pkg/imageio_ffmpeg/binaries/ffmpeg-linux-x86_64-v7.1"
+    with tempfile.TemporaryDirectory() as tmp:
         with mock.patch.object(video_memory.shutil, "which", return_value=None), \
-                mock.patch.object(video_memory, "_find_imageio_ffmpeg", return_value=None):
+                mock.patch.object(video_memory, "_find_imageio_ffmpeg", return_value=imageio_exe):
+            assert video_memory._ffmpeg(os.path.join(tmp, "missing_ffmpeg")) == imageio_exe
+    _reset()
+
+
+def test_custom_path_accepts_dir_file_and_quotes():
+    exe_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = os.path.join(tmp, exe_name)
+        Path(exe).write_text("")
+        with mock.patch.object(video_memory.shutil, "which", side_effect=AssertionError("不应查 PATH")), \
+                mock.patch.object(video_memory, "_find_imageio_ffmpeg", side_effect=AssertionError("不应查 imageio")):
             _reset()
             assert video_memory._ffmpeg(tmp) == exe
             _reset()
@@ -150,9 +161,10 @@ def test_both_nodes_expose_ffmpeg_path_last_with_empty_default():
 
 
 if __name__ == "__main__":
-    test_path_wins_over_imageio_and_custom()
-    test_imageio_wins_over_custom_when_path_missing()
-    test_custom_path_used_last_and_accepts_dir_file_and_quotes()
+    test_custom_wins_over_path_and_imageio()
+    test_invalid_custom_falls_back_to_path()
+    test_falls_back_to_imageio_when_path_missing()
+    test_custom_path_accepts_dir_file_and_quotes()
     test_custom_dir_without_exe_falls_through_to_error()
     test_all_missing_reports_custom_path()
     test_resolution_is_cached_per_custom_path()

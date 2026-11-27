@@ -89,19 +89,19 @@ def _probe_ffmpeg_exe(path: str) -> str | None:
 
 
 def _ffmpeg(custom_path: str = "") -> str:
-    """定位 ffmpeg：PATH → imageio-ffmpeg 内置 → 节点自定义路径，结果按自定义路径缓存。"""
+    """定位 ffmpeg：节点自定义路径 → PATH → imageio-ffmpeg 内置，结果按自定义路径缓存。"""
     key = (custom_path or "").strip()
     if key in _FFMPEG_CACHE:
         return _FFMPEG_CACHE[key]
-    found = shutil.which("ffmpeg") or _find_imageio_ffmpeg()
-    if found is None and key:
-        found = _probe_ffmpeg_exe(key)
-        if found is None:
-            logger.warning("节点自定义的 ffmpeg 路径不可用：%s", key)
+    found = _probe_ffmpeg_exe(key) if key else None
+    if key and found is None:
+        logger.warning("节点自定义的 ffmpeg 路径不可用，回退到自动查找：%s", key)
+    if found is None:
+        found = shutil.which("ffmpeg") or _find_imageio_ffmpeg()
     if found is None:
         tried = "PATH、imageio-ffmpeg 内置二进制"
         if key:
-            tried += f"、自定义路径 {key}"
+            tried = f"自定义路径 {key}、" + tried
         raise RuntimeError(
             f"未找到可用的 ffmpeg（已尝试：{tried}）：请安装 ffmpeg 并加入 PATH，"
             "或在节点 ffmpeg_path 填写可执行文件或其所在目录"
@@ -328,7 +328,7 @@ class PSLVideoCombineMemory(io.ComfyNode):
                 io.Combo.Input("preset", options=_PRESET_CHOICES, default="medium", tooltip="x264 速度/压缩比预设，仅 h264-mp4 软编使用。"),
                 io.String.Input(
                     "ffmpeg_path", default="",
-                    tooltip="自定义 ffmpeg 可执行文件或其所在目录，可留空。查找顺序：PATH → imageio-ffmpeg 内置二进制 → 此路径。",
+                    tooltip="自定义 ffmpeg 可执行文件或其所在目录，可留空。填写后优先使用；留空或不可用时依次回退 PATH、imageio-ffmpeg 内置二进制。",
                 ),
             ],
             outputs=[io.Video.Output(display_name="video", tooltip="内存中的 MP4 视频（fragmented 容器，PyAV/官方节点完全兼容）。")],
