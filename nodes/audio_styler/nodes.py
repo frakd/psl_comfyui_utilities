@@ -46,37 +46,47 @@ class AudioStyler(io.ComfyNode):
                     "intensity",
                     default=60.0,
                     min=0.0,
-                    max=100.0,
+                    max=150.0,
                     step=1.0,
                     display_name="强度 Intensity",
-                    tooltip="Scales the preset's EQ depth, band limits, compression, wobble, bitcrush and hiss.",
+                    tooltip=(
+                        "0-100 goes from neutral to the preset's full strength; 100-150 is the boost zone that "
+                        "continues scaling EQ depth, compression, wobble, bitcrush and hiss (band edges and "
+                        "compression are clamped for stability: HP <= 1500 Hz, LP >= 2000 Hz, threshold >= -32 dB, ratio <= 8)."
+                    ),
                 ),
                 io.Float.Input(
                     "reverb",
                     default=40.0,
                     min=0.0,
-                    max=100.0,
+                    max=150.0,
                     step=1.0,
                     display_name="混响 Reverb",
-                    tooltip="Reverb send level. Decay length and colour come from the preset (cinematic 1.8 s tail, telephone 60 ms).",
+                    tooltip=(
+                        "Reverb send level. Decay length and colour come from the preset (cinematic 1.8 s tail, "
+                        "telephone 60 ms). Values above 100 keep deepening the wet level."
+                    ),
                 ),
                 io.Float.Input(
                     "saturation",
                     default=30.0,
                     min=0.0,
-                    max=100.0,
+                    max=150.0,
                     step=1.0,
                     display_name="饱和 Saturation",
-                    tooltip="tanh soft saturation amount, independent of the preset.",
+                    tooltip=(
+                        "Unity-gain tanh soft saturation, independent of the preset. 0-100 blends dry into the "
+                        "curve; 100-150 keeps the blend full and hardens the knee (k 4 to 5.5)."
+                    ),
                 ),
                 io.Float.Input(
                     "tone",
                     default=0.0,
-                    min=-100.0,
-                    max=100.0,
+                    min=-150.0,
+                    max=150.0,
                     step=1.0,
                     display_name="明暗 Tone",
-                    tooltip="Tilt EQ: positive is brighter (highs up / lows down), negative is warmer. Up to +/-6 dB.",
+                    tooltip="Tilt EQ: positive is brighter (highs up / lows down), negative is warmer. +/-100 is +/-6 dB, +/-150 is +/-9 dB.",
                 ),
                 io.Float.Input(
                     "loudness_db",

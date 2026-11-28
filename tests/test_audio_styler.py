@@ -109,6 +109,32 @@ def test_derive_params_full_intensity():
     assert lofi["hiss"] > 0.0
 
 
+def test_derive_params_extended_intensity():
+    phone = dsp.derive_params("telephone", intensity=1.5)
+    assert 300.0 < phone["hp"] <= 1500.0
+    assert 2000.0 <= phone["lp"] < 3400.0
+    assert phone["comp_thr"] >= -32.0
+    assert phone["comp_ratio"] <= 8.0
+    lofi = dsp.derive_params("lofi", intensity=1.5)
+    assert lofi["bits"] == 4
+    assert lofi["hiss"] <= 0.3
+
+
+def test_extended_saturation_stays_unity_gain():
+    x = torch.tensor([[[0.01, -0.01, 0.05, -0.05]]])
+    y = dsp._saturate(x, 1.5)
+    assert torch.allclose(y, x, atol=2.5e-3)
+
+
+def test_all_presets_run_at_extended_intensity():
+    audio = _tone()
+    for preset in dsp.PRESETS:
+        out = dsp.apply_style(audio, 16000, preset=preset, intensity=1.5,
+                              reverb=1.5, saturation=1.5, tone=1.5, loudness_db=-16.0)
+        assert out.shape == audio.shape, preset
+        assert torch.isfinite(out).all(), preset
+
+
 def test_reverb_changes_output():
     audio = _tone()
     dry = dsp.apply_style(audio, 16000, preset="cinematic", reverb=0.0,
@@ -179,6 +205,9 @@ if __name__ == "__main__":
     test_all_presets_run()
     test_derive_params_neutral_at_zero_intensity()
     test_derive_params_full_intensity()
+    test_derive_params_extended_intensity()
+    test_extended_saturation_stays_unity_gain()
+    test_all_presets_run_at_extended_intensity()
     test_reverb_changes_output()
     test_batch_and_mono()
     test_saturation_preserves_small_signals()

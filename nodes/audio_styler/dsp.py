@@ -87,6 +87,17 @@ _TILT_LOW_HZ = 250.0
 _TILT_HIGH_HZ = 4000.0
 _TILT_MAX_DB = 6.0
 
+# 滑条 100% 恰好等于预设定义的全强度；100-150% 是"强化区"：
+# intensity 继续缩放 EQ/压缩/伪影（频带与压缩参数有安全钳制），
+# reverb/saturation/tone 也允许超到 150%。t<=1 时所有公式与旧版逐位一致。
+_RANGE_MAX = 1.5
+_HP_CAP_HZ = 1500.0
+_LP_FLOOR_HZ = 2000.0
+_COMP_THR_FLOOR_DB = -32.0
+_COMP_RATIO_CAP = 8.0
+_BITS_FLOOR = 4
+_HISS_CAP = 0.3
+
 
 def _clamp01(value: float) -> float:
     return min(1.0, max(0.0, float(value)))
@@ -104,21 +115,23 @@ def derive_params(
     saturation: float = 0.3,
     tone: float = 0.0,
 ) -> dict:
-    """Slider values (0..1, tone -1..1) -> concrete DSP parameters.
+    """Slider values (0..1.5, tone -1.5..1.5) -> concrete DSP parameters.
 
-    Mirrored by `derive()` in ui/audio_styler.js — keep them in sync.
+    1.0 equals the preset's full strength; 1.0-1.5 pushes past it (band edges
+    and compression are clamped for stability). Mirrored by `derive()` in
+    ui/audio_styler.js — keep them in sync.
     """
     if preset not in PRESETS:
         raise ValueError(f"unknown preset {preset!r}; expected one of {sorted(PRESETS)}")
     p = PRESETS[preset]
-    t = _clamp01(intensity)
+    t = min(max(float(intensity), 0.0), _RANGE_MAX)
 
-    hp = _log_interp(20.0, p["hp"], t)
-    lp = _log_interp(20000.0, p["lp"], t) if p["lp"] else None
+    hp = min(_log_interp(20.0, p["hp"], t), _HP_CAP_HZ)
+    lp = max(_log_interp(20000.0, p["lp"], t), _LP_FLOOR_HZ) if p["lp"] else None
 
     thr_full, ratio_full = p["comp"]
-    comp_thr = -6.0 + (thr_full + 6.0) * t
-    comp_ratio = 1.0 + (ratio_full - 1.0) * t
+    comp_thr = max(-6.0 + (thr_full + 6.0) * t, _COMP_THR_FLOOR_DB)
+    comp_ratio = min(1.0 + (ratio_full - 1.0) * t, _COMP_RATIO_CAP)
 
     rev_len, rev_tone = p["reverb"]
 
@@ -126,16 +139,16 @@ def derive_params(
         "hp": hp,
         "lp": lp,
         "eq": [(kind, f0, gain * t) for kind, f0, gain in p["eq"]],
-        "tilt_db": max(-1.0, min(1.0, float(tone))) * _TILT_MAX_DB,
+        "tilt_db": min(max(float(tone), -_RANGE_MAX), _RANGE_MAX) * _TILT_MAX_DB,
         "comp_thr": comp_thr,
         "comp_ratio": comp_ratio,
-        "reverb_amount": _clamp01(reverb),
+        "reverb_amount": min(max(float(reverb), 0.0), _RANGE_MAX),
         "reverb_len": rev_len,
         "reverb_tone": rev_tone,
-        "drive": _clamp01(saturation),
-        "bits": int(round(16 - (16 - p["bits"]) * t)),
+        "drive": min(max(float(saturation), 0.0), _RANGE_MAX),
+        "bits": min(16, max(_BITS_FLOOR, int(round(16 - (16 - p["bits"]) * t)))),
         "wobble_ms": p["wobble_ms"] * t,
-        "hiss": p["hiss"] * t,
+        "hiss": min(p["hiss"] * t, _HISS_CAP),
     }
 
 
@@ -219,12 +232,14 @@ def _saturate(x: torch.Tensor, amount: float) -> torch.Tensor:
     "broken" as the dry/wet mix rose. tanh(k*x)/k has unity small-signal gain,
     so the saturation character no longer scales with program level.
     """
-    amount = min(max(amount, 0.0), 1.0)
+    amount = min(max(amount, 0.0), _RANGE_MAX)
     if amount <= 0.005:
         return x
+    # 0-1：干声→全曲线混合；1-1.5：混合已满，膝点继续变硬（k 1→5.5）。
+    blend = min(1.0, amount)
     k = 1.0 + 3.0 * amount
     shaped = torch.tanh(x * k) / k
-    return x + (shaped - x) * amount
+    return x + (shaped - x) * blend
 
 
 def _compress(x: torch.Tensor, sample_rate: int, threshold_db: float, ratio: float, hop: int = 256) -> torch.Tensor:
@@ -353,8 +368,9 @@ def apply_style(
 ) -> torch.Tensor:
     """Style [batch, channels, samples] audio; returns the same shape and dtype.
 
-    intensity / reverb / saturation / mix are 0..1, tone is -1..1 and
-    loudness_db is the target RMS level of the processed (wet) signal.
+    intensity / reverb / saturation are 0..1.5 (1.0 = preset full strength),
+    mix is 0..1, tone is -1.5..1.5, and loudness_db is the target RMS level of
+    the processed (wet) signal.
     """
     if waveform.dim() != 3:
         raise ValueError(f"apply_style: expected [batch, channels, samples], got {tuple(waveform.shape)}")

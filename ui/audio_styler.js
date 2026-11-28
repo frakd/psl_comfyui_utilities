@@ -22,6 +22,14 @@ const MIN_NODE_W = 372;
 const TILT_LOW_HZ = 250;
 const TILT_HIGH_HZ = 4000;
 const TILT_MAX_DB = 6;
+// 与 dsp.py 的强化区参数一致：100% = 预设全强度，150% = 强化上限。
+const RANGE_MAX = 1.5;
+const HP_CAP_HZ = 1500;
+const LP_FLOOR_HZ = 2000;
+const COMP_THR_FLOOR_DB = -32;
+const COMP_RATIO_CAP = 8;
+const BITS_FLOOR = 4;
+const HISS_CAP = 0.3;
 const STORAGE_PREFIX = 'psl_audio_styler:';
 
 // 与 dsp.py PRESETS 保持一致（intensity 插值的全强度目标值）。
@@ -62,10 +70,10 @@ const PRESET_META = [
 ];
 
 const SLIDERS = [
-    { name: 'intensity', label: '强度', min: 0, max: 100, step: 1, format: (v) => String(Math.round(v)) },
-    { name: 'reverb', label: '混响', min: 0, max: 100, step: 1, format: (v) => String(Math.round(v)) },
-    { name: 'saturation', label: '饱和', min: 0, max: 100, step: 1, format: (v) => String(Math.round(v)) },
-    { name: 'tone', label: '明暗', min: -100, max: 100, step: 1, format: (v) => String(Math.round(v)) },
+    { name: 'intensity', label: '强度', min: 0, max: 150, step: 1, format: (v) => String(Math.round(v)) },
+    { name: 'reverb', label: '混响', min: 0, max: 150, step: 1, format: (v) => String(Math.round(v)) },
+    { name: 'saturation', label: '饱和', min: 0, max: 150, step: 1, format: (v) => String(Math.round(v)) },
+    { name: 'tone', label: '明暗', min: -150, max: 150, step: 1, format: (v) => String(Math.round(v)) },
     { name: 'loudness_db', label: '响度', min: -30, max: -10, step: 0.5, format: (v) => Number(v).toFixed(1) },
     { name: 'mix', label: '干湿', min: 0, max: 100, step: 1, format: (v) => String(Math.round(v)) },
 ];
@@ -268,35 +276,37 @@ function readWidgetValues(node) {
 // 镜像 dsp.derive_params；两边必须同步修改。
 function derive(v) {
     const preset = PRESETS[v.preset] || PRESETS.cinematic;
-    const t = clamp01(v.intensity / 100);
+    const t = clamp(v.intensity / 100, 0, RANGE_MAX);
     return {
-        hp: logInterp(20, preset.hp, t),
-        lp: preset.lp ? logInterp(20000, preset.lp, t) : null,
+        hp: Math.min(logInterp(20, preset.hp, t), HP_CAP_HZ),
+        lp: preset.lp ? Math.max(logInterp(20000, preset.lp, t), LP_FLOOR_HZ) : null,
         eq: preset.eq.map(({ kind, f, g }) => ({ kind, f, g: g * t })),
-        tiltDb: clamp(v.tone / 100, -1, 1) * TILT_MAX_DB,
-        compThr: -6 + (preset.compThr + 6) * t,
-        compRatio: 1 + (preset.compRatio - 1) * t,
-        revAmount: clamp01(v.reverb / 100),
+        tiltDb: clamp(v.tone / 100, -RANGE_MAX, RANGE_MAX) * TILT_MAX_DB,
+        compThr: Math.max(-6 + (preset.compThr + 6) * t, COMP_THR_FLOOR_DB),
+        compRatio: Math.min(1 + (preset.compRatio - 1) * t, COMP_RATIO_CAP),
+        revAmount: clamp(v.reverb / 100, 0, RANGE_MAX),
         revLen: preset.revLen,
         revTone: preset.revTone,
-        drive: clamp01(v.saturation / 100),
-        bits: Math.round(16 - (16 - preset.bits) * t),
+        drive: clamp(v.saturation / 100, 0, RANGE_MAX),
+        bits: Math.max(BITS_FLOOR, Math.min(16, Math.round(16 - (16 - preset.bits) * t))),
         wobbleMs: preset.wobbleMs * t,
-        hiss: preset.hiss * t,
+        hiss: Math.min(preset.hiss * t, HISS_CAP),
         mix: clamp01(v.mix / 100),
         loudness: Number.isFinite(v.loudness_db) ? v.loudness_db : -18,
     };
 }
 
 // 与 dsp._saturate 相同的单位增益 tanh：小信号保持原电平，只弯峰值。
+// 0-1 干声→全曲线混合；1-1.5 混合已满，膝点继续变硬（k 4→5.5）。
 function makeSatCurve(amount) {
     const curve = new Float32Array(2048);
-    const a = clamp01(amount);
+    const a = clamp(amount, 0, RANGE_MAX);
+    const blend = Math.min(1, a);
     const k = 1 + 3 * a;
     for (let i = 0; i < curve.length; i += 1) {
         const x = (i / (curve.length - 1)) * 2 - 1;
         const shaped = Math.tanh(k * x) / k;
-        curve[i] = x + (shaped - x) * a;
+        curve[i] = x + (shaped - x) * blend;
     }
     return curve;
 }
