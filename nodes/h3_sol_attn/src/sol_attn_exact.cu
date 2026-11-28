@@ -61,7 +61,6 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
     const uint16_t* __restrict__ blk_idx, const int32_t* __restrict__ blk_cnt,
     const __nv_bfloat16* __restrict__ o_part, const float* __restrict__ m_part,
     const float* __restrict__ l_part,
-    const int8_t* __restrict__ vRow,          // [B*H,Tp,D] int8, row-major (token tiles)
     const uint32_t* __restrict__ tok_idx, const int32_t* __restrict__ tok_cnt, int n_tok,
     TOut* __restrict__ out,
     int T, int Tp, int H, int NTB, int q_block_start, int full_NQ, int out_T,
@@ -212,15 +211,14 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
             }
             for (int idx = tid; idx < BK * VEC; idx += NTHREADS) {
                 const int j = idx / VEC, c16 = idx % VEC, kp = perm_d(j);
-                uint4 raw = make_uint4(0u, 0u, 0u, 0u);
-                if (j < nvalid)
-                    raw = *reinterpret_cast<const uint4*>(
-                        vRow + ((int64_t)bh * Tp + my_tok[ti * BK + j]) * HD + c16 * 16);
-                const uint8_t* b = reinterpret_cast<const uint8_t*>(&raw);
+                const uint32_t t = (j < nvalid) ? my_tok[ti * BK + j] : 0;
+                const int8_t* vtok = vTi + (int64_t)bh * HD * Tp
+                                   + (int64_t)(t >> 6) * BK + perm_d(t & 63);
                 #pragma unroll
                 for (int i = 0; i < 16; ++i) {
                     const int c = c16 * 16 + i;
-                    SVT(0)[c * LDV + (((kp >> 4) ^ swz_v(c)) << 4) + (kp & 15)] = (int8_t)b[i];
+                    const int8_t v = (j < nvalid) ? vtok[(int64_t)c * Tp] : (int8_t)0;
+                    SVT(0)[c * LDV + (((kp >> 4) ^ swz_v(c)) << 4) + (kp & 15)] = v;
                 }
             }
             cp_commit();
@@ -258,7 +256,7 @@ void launch_sol_exact(
     const void* vTi, const void* vsc,
     const void* blk_idx, const void* blk_cnt,
     const void* o_part, const void* m_part, const void* l_part,
-    const void* vRow, const void* tok_idx, const void* tok_cnt, int n_tok, void* out,
+    const void* tok_idx, const void* tok_cnt, int n_tok, void* out,
     int B, int T, int Tp, int H, int NQ, int NTB,
     int q_block_start, int q_blocks, int full_NQ, int out_T,
     float scale_log2, int elem, cudaStream_t stream)
@@ -270,7 +268,7 @@ void launch_sol_exact(
         (const int8_t*)vTi, (const float*)vsc,                                         \
         (const uint16_t*)blk_idx, (const int32_t*)blk_cnt,                             \
         (const __nv_bfloat16*)o_part, (const float*)m_part, (const float*)l_part,     \
-        (const int8_t*)vRow, (const uint32_t*)tok_idx, (const int32_t*)tok_cnt, n_tok, \
+        (const uint32_t*)tok_idx, (const int32_t*)tok_cnt, n_tok,                     \
         (TOut*)out, T, Tp, H, NTB, q_block_start, full_NQ, out_T, scale_log2)
     if (elem == sol::SOL_FP16) SOLX_LAUNCH(__half);
     else SOLX_LAUNCH(__nv_bfloat16);

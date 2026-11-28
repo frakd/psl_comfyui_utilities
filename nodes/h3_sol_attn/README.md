@@ -70,23 +70,33 @@ psl_sol_attn.exact_range(
 )
 ```
 
-All tensors must remain alive for the duration of the async launches. The
-workspace layout is the upstream `sol_attn_plan` layout for the same shape and
-`token_aug`; `prepare` runs finish + route + token once, and `exact_range` may
-be called repeatedly for disjoint query-block ranges.
+All tensors must remain alive for the duration of the async launches. Read
+offsets and the allocation size from `psl_sol_attn.plan(batch, seq_len, heads,
+token_aug)`; this private plan omits `vRow`. `prepare` runs finish + route +
+token once, and `exact_range` may be called repeatedly for disjoint query-block
+ranges.
 
 ## Local changes vs v0.2.42
 
 - `src/sol_attn_exact.cu`: the exact kernel accepts a global query-block start,
   the full `NQ` for workspace indexing, and an output row stride (`out_T`), so a
-  launch can write one `[1, out_T, H, 128]` slice.
+  launch can write one `[1, out_T, H, 128]` slice. Token tiles now gather V from
+  the existing column-major `vTi` carrier instead of `vRow`.
 - `src/sol_attn.cu`: route/token preparation is split from the exact launch;
   `launch_sol_attn_core_prepare` and `launch_sol_attn_core_exact_range` expose
   the two phases. The existing full-output `launch_sol_attn_core` remains.
-- `psl_sol_attn.cpp`: private pybind11 bindings for `prepare` / `exact_range`.
+  `vRow` is no longer allocated in the workspace plan; this removes the
+  row-major V copy while keeping `token_aug` at 256.
+- `src/sol_attn_producer.cu`, `src/sol_attn_vtranspose.cu`: the dead `vRow`
+  writes and parameters are removed.
+- `psl_sol_attn.cpp`: private pybind11 bindings for `plan`, `producer_begin` /
+  `producer_chunk`, `prepare` and `exact_range`. The node allocates and reads
+  the workspace with this private plan, so it does not depend on the official
+  plan's vRow layout.
 - `setup.py`: focused extension build; only the seven Sol-Attn translation
   units are compiled, no cutlass/flash-attention submodules are needed.
 
-The upstream kernel math and workspace layout are unchanged. Numerical tests
-compare the full official output against the ranged output for complete and
-partial final blocks, with and without token routing.
+The upstream kernel math is unchanged; the workspace layout differs only by the
+removed `vRow` slot. Numerical tests compare the full official output against
+the ranged output for complete and partial final blocks, with and without token
+routing.

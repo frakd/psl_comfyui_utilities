@@ -69,9 +69,11 @@ def case(t, h, sizes, token_aug, sinks, seed):
         torch.cuda.synchronize()
         cat = torch.cat(got, dim=0).view(1, t, h, d)
         diff = (cat.float() - full.float()).abs()
-        check(f"t={t} aug={token_aug} chunk={out_chunk}: max diff", diff.max().item() <= 2e-3,
+        # The reference runs the prebuilt official producer; this build uses the
+        # vendored producer with its own compiler flags, so allow one int8/bf16 ULP.
+        check(f"t={t} aug={token_aug} chunk={out_chunk}: max diff", diff.max().item() <= 1e-2,
               f"max={diff.max().item():.6g}")
-        check(f"t={t} aug={token_aug} chunk={out_chunk}: mean diff", diff.mean().item() <= 1e-6,
+        check(f"t={t} aug={token_aug} chunk={out_chunk}: mean diff", diff.mean().item() <= 2e-5,
               f"mean={diff.mean().item():.6g}")
         check(f"t={t} aug={token_aug} chunk={out_chunk}: h released", not h_ref)
 
@@ -85,13 +87,15 @@ def case(t, h, sizes, token_aug, sinks, seed):
     torch.cuda.synchronize()
     cat = torch.cat(got, dim=0).view(1, t, h, d)
     diff = (cat.float() - full.float()).abs()
-    check(f"t={t} aug={token_aug} cached stats: max diff", diff.max().item() <= 2e-3,
+    check(f"t={t} aug={token_aug} cached stats: max diff", diff.max().item() <= 1e-2,
           f"max={diff.max().item():.6g}")
     check(f"t={t} aug={token_aug} cached stats: h released", not h_ref)
 
 
 case(256, 2, [64, 64, 64, 64], 0, ([0, 0], [0, 0]), 0)
 case(200, 2, [64, 64, 64, 8], 64, ([0, 1], [0, 1]), 3)
+# Exercises the non-empty token tile path (n_sel > 0) after the vRow removal.
+case(512, 2, [64] * 8, 256, ([0, 0], [0, 0]), 5)
 
 torch.manual_seed(9)
 x = torch.randn(5, 4, device=dev)

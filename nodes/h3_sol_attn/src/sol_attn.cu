@@ -45,13 +45,13 @@ void launch_sol_preprocess(const void*, const void*, const void*, void*, void*, 
 size_t sol_preprocess_scratch_bytes(int, int, int);
 void launch_sol_producer(const void*, const void*, const void*, const void*,
                          const void*, const void*, void*, void*, void*, void*,
-                         void*, void*, void*, void*, void*, void*, void*, void*,
+                         void*, void*, void*, void*, void*, void*, void*,
                          const void*, float, int, bool, int, int, int, int, int, int, int,
                          cudaStream_t);
 void launch_sol_finish(void*, void*, void*, void*, const void*, const void*, void*,
                        const void*, int, int, int, int, int, int, float, float,
                        cudaStream_t);
-void launch_sol_vtranspose(const void*, const void*, void*, void*, int, int, int, int,
+void launch_sol_vtranspose(const void*, const void*, void*, int, int, int, int,
                            int64_t, int64_t, int64_t, int, cudaStream_t);
 void launch_sol_route(const void*, const void*, const void*, const void*, const void*,
                       const void*, const void*, void*, void*, void*, void*, void*, void*,
@@ -60,7 +60,7 @@ void launch_sol_route(const void*, const void*, const void*, const void*, const 
                       float, cudaStream_t);
 void launch_sol_exact(const void*, const void*, const void*, const void*, const void*,
                       const void*, const void*, const void*, const void*, const void*,
-                      const void*, const void*, const void*, const void*, int, void*,
+                      const void*, const void*, const void*, int, void*,
                       int, int, int, int, int, int, int, int, int, int, float, int, cudaStream_t);
 void launch_sol_token(const void*, const void*, const void*, void*, void*, void*, void*,
                       const void*, const void*, const void*, void*, void*,
@@ -114,7 +114,7 @@ struct Plan {
         // token routing (empty at n_tok 0)
         const size_t on = n_tok > 0 ? 1 : 0;
         const size_t NG = (NQ + sol::TOK_GROUP - 1) / sol::TOK_GROUP, W = (NTB + 31) / 32;
-        vRow    = take(on * bh * Tp * HD);
+        vRow    = 0;   // token tiles read V from vTi; no row-major workspace copy
         tokRef  = take(on * bh * NQ * sizeof(float));             // per query block (route)
         tokBits = take(on * bh * NQ * W * sizeof(uint32_t));
         gCen8   = take(on * bh * NG * HD);                         // per group
@@ -195,7 +195,7 @@ void run_exact_range(const Plan& p, char* w, void* out, int batch, int seq_len,
 {
     launch_sol_exact(w + p.qiP, w + p.qs, w + p.kiP, w + p.ksb, w + p.vTi, w + p.vsc,
                      w + p.idx, w + p.cnt, w + p.oPart, w + p.mPart, w + p.lPart,
-                     w + p.vRow, w + p.tokIdx, w + p.tokCnt, n_tok, out,
+                     w + p.tokIdx, w + p.tokCnt, n_tok, out,
                      batch, seq_len, p.Tp, num_heads, p.NQ, p.NTB,
                      q_block_start, q_blocks, p.NQ, out_T,
                      scale_log2, elem, stream);
@@ -278,7 +278,7 @@ extern "C" void sol_producer_chunk(
     char* w = reinterpret_cast<char*>(workspace);
     launch_sol_producer(qkv, fab, qw, kw, kmean, vscale,
                         w + p.qiP, w + p.qs, w + p.kiP, w + p.ksb,
-                        w + p.vTi, n_tok ? w + p.vRow : nullptr, w + p.vcT, w + p.scratch,
+                        w + p.vTi, w + p.vcT, w + p.scratch,
                         w + p.cen8, w + p.cens, w + p.qmean, w + p.statsV,
                         blen, rope_eps, rot_dim, split_half, t0, M, seq_len, p.Tp, num_heads,
                         p.NPAD, p.NQ, stream);
@@ -381,7 +381,7 @@ extern "C" void launch_sol_attn(
                           batch, seq_len, key_len, p.Tp, num_heads, p.NTB, p.NPAD, p.NQ,
                           qs_b, qs_t, qs_h, ks_b, ks_t, ks_h, vs_b, vs_t, vs_h,
                           tau, scale_log2, elem, stream);
-    launch_sol_vtranspose(v, w + p.vsc, w + p.vTi, n_tok ? w + p.vRow : nullptr, batch, key_len, p.Tp, num_heads,
+    launch_sol_vtranspose(v, w + p.vsc, w + p.vTi, batch, key_len, p.Tp, num_heads,
                           vs_b, vs_t, vs_h, elem, stream);
     run_route_exact(p, w, ext_threshold, out, blen, tail, batch, seq_len, key_len, num_heads,
                     sink_start, sink_end, sink_q_start, sink_q_end, q_offset, scale_log2, elem, n_tok, stream);

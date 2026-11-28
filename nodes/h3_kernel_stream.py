@@ -58,6 +58,13 @@ def _vscale_of(vamax, ck):
     return (vamax / 127.0 * ck._SOL_VSCALE_MARGIN).clamp_min(1e-8)
 
 
+def _ksums_of(ws, p, bh, hd):
+    scratch, npad, ntb = int(p["scratch"]), int(p["NPAD"]), int(p["NTB"])
+    return ws[scratch:scratch + bh * npad * hd * 4].view(torch.float32).view(
+        bh, npad, hd,
+    )[:, :ntb]
+
+
 def _run_chunked(
     qkv_chunks, t, h, rope_freqs, qk_norm_weights,
     tau, sink_blocks, sink_q_blocks, token_aug,
@@ -81,16 +88,14 @@ def _run_chunked(
     ck._check_sol_args(dev, sink_blocks, sink_q_blocks, 0.0)
     lengths = ck._block_lengths(t, (t + 63) // 64, dev, None)
     qw, kw = (w.to(device=dev, dtype=torch.bfloat16).contiguous() for w in qk_norm_weights)
-    p = ck._C.sol_attn_plan(1, t, h, token_aug=int(token_aug))
-    ws = torch.empty(p["total"], dtype=torch.uint8, device=dev)
+    p = ext.plan(1, t, h, int(token_aug))
+    ws = torch.empty(int(p["total"]), dtype=torch.uint8, device=dev)
     stream = torch.cuda.current_stream(dev).cuda_stream
     width = 3 * h * d
     factory = _release_chunk_factory(h_ref, target_passes, qkv_chunks)
 
     def produce(km, vsc):
-        ck._C.sol_producer_begin(
-            ck._wrap_for_dlpack(ws), 1, t, h, stream, token_aug=int(token_aug),
-        )
+        ext.producer_begin(ws.data_ptr(), 1, t, h, int(token_aug), stream)
         t0 = 0
         for chunk in factory():
             m = chunk.shape[-2]
@@ -102,12 +107,12 @@ def _run_chunked(
                     f"{_NODE}: qkv chunks must be [M, {width}] bf16 on {dev}, "
                     f"got {tuple(chunk.shape)} {chunk.dtype} on {chunk.device}"
                 )
-            ck._C.sol_producer_chunk(
-                ck._wrap_for_dlpack(ws), ck._wrap_for_dlpack(chunk.contiguous()),
-                ck._wrap_for_dlpack(fab), ck._wrap_for_dlpack(qw), ck._wrap_for_dlpack(kw),
-                ck._wrap_for_dlpack(km), ck._wrap_for_dlpack(vsc),
-                float(1e-6), rot, t0, m, 1, t, h, stream,
-                block_len=None, token_aug=int(token_aug), split_half=True,
+            chunk = chunk.contiguous()
+            ext.producer_chunk(
+                ws.data_ptr(), chunk.data_ptr(), fab.data_ptr(),
+                qw.data_ptr(), kw.data_ptr(), km.data_ptr(), vsc.data_ptr(),
+                0, float(1e-6), rot, True, t0, m, 1, t, h,
+                int(token_aug), stream,
             )
             t0 += m
         if t0 != t:
@@ -115,7 +120,7 @@ def _run_chunked(
 
     if kmean is None or vscale is None:
         produce(torch.zeros(h, d, device=dev), torch.ones(h, d, device=dev))
-        kmean = ck._ws_ksums(ws, p, h).sum(1) / lengths.sum()
+        kmean = _ksums_of(ws, p, h, d).sum(1) / lengths.sum()
         vscale = _vscale_of(
             ws[p["statsV"]:p["statsV"] + h * d * 4].view(torch.float32), ck,
         )

@@ -30,7 +30,8 @@ _SOURCE_NAMES = (
     "sol_attn_token.cu",
 )
 _EXTENSION_NAME = "psl_sol_attn"
-_BUILD_VERSION = "1"
+_API_VERSION = 2
+_BUILD_VERSION = "2"
 _EXTENSION = None
 
 
@@ -174,6 +175,13 @@ def load_extension(auto_build=True):
                 "psl_sol_attn is not built. Enable auto_build or run "
                 "nodes/h3_sol_attn/setup.py build_ext --inplace with ComfyUI's Python."
             ) from exc
+        extension = _build_extension()
+    if getattr(extension, "API_VERSION", 0) != _API_VERSION:
+        if not auto_build:
+            raise RuntimeError(
+                "psl_sol_attn is stale (API {} != {}). Rebuild it or enable auto_build."
+                .format(getattr(extension, "API_VERSION", 0), _API_VERSION)
+            )
         extension = _build_extension()
     _EXTENSION = extension
     return extension
