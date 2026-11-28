@@ -1,0 +1,73 @@
+# psl_sol_attn
+
+Private ranged-output Sol-Attn extension for MiniMax H3.
+
+Source vendored from [`Comfy-Org/comfy-kitchen`](https://github.com/Comfy-Org/comfy-kitchen)
+tag `v0.2.42` (commit `6022b48b7e39fdd31f0124de268a8267af46d4e0`), Apache-2.0.
+Only the Sol-Attn sources are present. The upstream kernel math is unchanged;
+the exact-output stage accepts a query-block range and an output row stride so
+the node can build the H3 residual stream chunk by chunk instead of allocating
+the full `[tokens, 56, 128]` attention output.
+
+## Build
+
+The binary is deliberately not committed. Build it against the same Python,
+PyTorch and CUDA runtime that ComfyUI uses:
+
+```bash
+# from this directory, using ComfyUI's embedded Python
+<ComfyUI-Python> setup.py build_ext --inplace
+```
+
+`TORCH_CUDA_ARCH_LIST` is honored. `PSL_H3_CUDA_ARCHS` overrides it:
+
+```bash
+PSL_H3_CUDA_ARCHS="8.9"        # RTX 4080S / Ada
+PSL_H3_CUDA_ARCHS="12.0"       # RTX 50 series / Blackwell
+PSL_H3_CUDA_ARCHS="8.9;12.0"   # one binary for both
+```
+
+Build with the same Python minor and PyTorch build as the target ComfyUI.
+A `.pyd` built for one Python/`torch`/platform combination is not portable to
+another. For other machines, rebuild from this source (or ship a matching
+wheel); do not copy `build/` or the generated `.pyd` into git.
+
+## Python API
+
+```python
+import psl_sol_attn
+
+psl_sol_attn.prepare(
+    workspace.data_ptr(), vscale.data_ptr(), kmean_next.data_ptr(), vamax_out.data_ptr(),
+    block_len_ptr_or_0, True,
+    batch, seq_len, heads, tau, scale, threshold_ptr_or_0,
+    sink_start, sink_end, sink_q_start, sink_q_end, token_aug, stream_ptr,
+)
+
+psl_sol_attn.exact_range(
+    workspace.data_ptr(), out_chunk.data_ptr(),
+    batch, seq_len, heads, q_block_start, q_blocks, out_T,
+    scale, token_aug, stream_ptr,
+)
+```
+
+All tensors must remain alive for the duration of the async launches. The
+workspace layout is the upstream `sol_attn_plan` layout for the same shape and
+`token_aug`; `prepare` runs finish + route + token once, and `exact_range` may
+be called repeatedly for disjoint query-block ranges.
+
+## Local changes vs v0.2.42
+
+- `src/sol_attn_exact.cu`: the exact kernel accepts a global query-block start,
+  the full `NQ` for workspace indexing, and an output row stride (`out_T`), so a
+  launch can write one `[1, out_T, H, 128]` slice.
+- `src/sol_attn.cu`: route/token preparation is split from the exact launch;
+  `launch_sol_attn_core_prepare` and `launch_sol_attn_core_exact_range` expose
+  the two phases. The existing full-output `launch_sol_attn_core` remains.
+- `psl_sol_attn.cpp`: private pybind11 bindings for `prepare` / `exact_range`.
+- `setup.py`: focused extension build; only the seven Sol-Attn translation
+  units are compiled, no cutlass/flash-attention submodules are needed.
+
+The upstream kernel math and workspace layout are unchanged. Numerical tests
+compare the full official output against the ranged output for complete and
+partial final blocks, with and without token routing.

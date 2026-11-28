@@ -1,0 +1,11 @@
+*.pyd
+*.so
+*.dll
+*.obj
+*.lib
+*.exp
+*.pdb
+build/
+*.egg-info/
+__pycache__/
+*.o

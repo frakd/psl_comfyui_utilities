@@ -6,6 +6,7 @@ from .audio_styler import AudioStyler
 from .cached_clip_text_encode import CachedCLIPTextEncode
 from .deep_vram_cleanup import DeepVRAMCleanup
 from .h3_av_lora import MiniMaxH3AVLoRAStack
+from .h3_kernel_stream import MiniMaxH3AttentionKernelStream
 from .h3_prompt_weight import MiniMaxH3ImagePromptWeightPreset
 from .h3_seam_guide import MiniMaxH3SeamGuide
 from .h3_stream_attention import MiniMaxH3AttentionOutputStream
@@ -35,6 +36,7 @@ _NODE_CLASSES = (
     CachedCLIPTextEncode,
     AnySwitch,
     MiniMaxH3AVLoRAStack,
+    MiniMaxH3AttentionKernelStream,
     MiniMaxH3AttentionOutputStream,
     MiniMaxH3SeamGuide,
     MiniMaxH3ImagePromptWeightPreset,
