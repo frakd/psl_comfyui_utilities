@@ -30,8 +30,8 @@ _SOURCE_NAMES = (
     "sol_attn_token.cu",
 )
 _EXTENSION_NAME = "psl_sol_attn"
-_API_VERSION = 2
-_BUILD_VERSION = "2"
+_API_VERSION = 3
+_BUILD_VERSION = "3"
 _EXTENSION = None
 
 

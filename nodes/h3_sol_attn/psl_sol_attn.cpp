@@ -35,7 +35,7 @@ extern "C" void sol_producer_chunk(
     int batch, int seq_len, int num_heads, int n_tok, cudaStream_t stream);
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.attr("API_VERSION") = 2;
+    m.attr("API_VERSION") = 3;
     m.def("plan", [](int batch, int seq_len, int num_heads, int token_aug) {
         int64_t values[64];
         const int count = sol_attn_plan(

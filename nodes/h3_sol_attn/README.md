@@ -86,7 +86,11 @@ ranges.
   `launch_sol_attn_core_prepare` and `launch_sol_attn_core_exact_range` expose
   the two phases. The existing full-output `launch_sol_attn_core` remains.
   `vRow` is no longer allocated in the workspace plan; this removes the
-  row-major V copy while keeping `token_aug` at 256.
+  row-major V copy while keeping `token_aug` at 256. The routed block list is
+  now a `[BH, NQ, ceil(NTB/32)]` uint32 bitmap instead of a dense uint16 list;
+  the exact kernel walks set bits in ascending block order. A true CSR list
+  needs a dynamic selected-total or a second route pass, so the fixed-size
+  bitmap is the compact layout used here.
 - `src/sol_attn_producer.cu`, `src/sol_attn_vtranspose.cu`: the dead `vRow`
   writes and parameters are removed.
 - `psl_sol_attn.cpp`: private pybind11 bindings for `plan`, `producer_begin` /

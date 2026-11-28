@@ -18,7 +18,7 @@
 // Sol-Attn routing + approximate tail. Both the routing decision and the tail
 // are centroid quantities, so this is an [N x N] problem and all rows of a
 // query block share one tail. Emits per (batch, head, query block):
-//   blk_idx / blk_cnt        the routed list the exact kernel walks
+//   blk_bits / blk_cnt       selected-block bitmap and count the exact kernel walks
 //   o_part, m_part, l_part   one softmax state, in the exact kernel's units
 //                            (o / vsc; o and l both x255)
 
@@ -42,7 +42,7 @@ __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
     const int8_t* __restrict__ kciP, const float* __restrict__ kcs,
     const __nv_bfloat16* __restrict__ vcT, const float* __restrict__ vsc,
     const float* __restrict__ threshold,
-    uint16_t* __restrict__ blk_idx, int32_t* __restrict__ blk_cnt,
+    uint32_t* __restrict__ blk_bits, int32_t* __restrict__ blk_cnt,
     __nv_bfloat16* __restrict__ o_part, float* __restrict__ m_part,
     float* __restrict__ l_part,
     float* __restrict__ tok_ref,       // token routing: best unrouted pooled score per query block, or null
@@ -87,13 +87,17 @@ __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
         q_in_sink[1] = live[1] && qr[1] >= sink_qs && qr[1] < sink_qe;
     }
 
+    const int W = (NTB + 31) >> 5;
     const int S = max(0, min(sink_e, NTB) - sink_s);
     int cnt[2] = {live[0] ? S : 0, live[1] ? S : 0};
     #pragma unroll
     for (int rr = 0; rr < 2; ++rr) {
         if (live[rr]) {
-            uint16_t* row = blk_idx + ((size_t)bh * NQ + qr[rr]) * NTB;
-            for (int i = qd; i < S; i += 4) row[i] = (uint16_t)(sink_s + i);
+            uint32_t* row = blk_bits + ((size_t)bh * NQ + qr[rr]) * W;
+            for (int i = qd; i < S; i += 4) {
+                const int b = sink_s + i;
+                atomicOr(row + (b >> 5), 1u << (b & 31));
+            }
         }
     }
 
@@ -105,10 +109,10 @@ __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
     }
     float m_r[2] = {NEG, NEG}, l_r[2] = {0.f, 0.f};
     float refm[2] = {NEG, NEG};
-    const int W = (NTB + 31) >> 5;
 
     for (int gs = 0; gs < NTB; gs += BN) {
         uint32_t cbits[2][2] = {{0u, 0u}, {0u, 0u}};   // this thread's candidate flags in the 64-block group
+        uint32_t selbits[2][2] = {{0u, 0u}, {0u, 0u}}; // selected block ids for this group
         __syncthreads();
         for (int idx = tid; idx < BN * (HD / 16); idx += NTHREADS) {
             const int p = idx / (HD / 16), c16 = idx % (HD / 16);
@@ -170,14 +174,10 @@ __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
                 if (qd >= 1) prefix += x;
                 x = __shfl_up_sync(0xffffffffu, prefix, 2, 4);
                 if (qd >= 2) prefix += x;
-                const int before = prefix - (int)cand[0] - (int)cand[1];
                 const int total = __shfl_sync(0xffffffffu, prefix, 3, 4);
-                const int slot0 = cnt[rr] + before;
-                const int slot1 = slot0 + (int)cand[0];
                 if (live[rr]) {
-                    uint16_t* row = blk_idx + ((size_t)bh * NQ + qr[rr]) * NTB;
-                    if (cand[0]) row[slot0] = (uint16_t)(gs + c0);
-                    if (cand[1]) row[slot1] = (uint16_t)(gs + c0 + 1);
+                    if (cand[0]) selbits[rr][c0 >> 5] |= 1u << (c0 & 31);
+                    if (cand[1]) selbits[rr][(c0 + 1) >> 5] |= 1u << ((c0 + 1) & 31);
                 }
                 cnt[rr] += total;
                 // token routing: a block unrouted by this row AND by its TOK_GROUP partner
@@ -216,6 +216,18 @@ __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
                     if (qd == 0 && live[rr] && word < W)
                         cand_bits[((size_t)bh * NQ + qr[rr]) * W + word] = b;
                 }
+            }
+        }
+        #pragma unroll
+        for (int rr = 0; rr < 2; ++rr) {
+            #pragma unroll
+            for (int wd = 0; wd < 2; ++wd) {
+                uint32_t b = selbits[rr][wd];
+                b |= __shfl_xor_sync(0xffffffffu, b, 1);
+                b |= __shfl_xor_sync(0xffffffffu, b, 2);
+                const int word = (gs >> 5) + wd;
+                if (qd == 0 && live[rr] && word < W && b)
+                    atomicOr(blk_bits + ((size_t)bh * NQ + qr[rr]) * W + word, b);
             }
         }
         float m_new[2] = {m_r[0], m_r[1]};
@@ -310,7 +322,7 @@ __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
 void launch_sol_route(
     const void* cen8, const void* cens, const void* kciP, const void* kcs,
     const void* vcT, const void* vsc, const void* threshold,
-    void* blk_idx, void* blk_cnt, void* o_part, void* m_part, void* l_part, void* tok_ref, void* cand_bits,
+    void* blk_bits, void* blk_cnt, void* o_part, void* m_part, void* l_part, void* tok_ref, void* cand_bits,
     // NQ (query blocks) and NTB (key blocks, of T key tokens) differ when the
     // keys carry rows the queries leave out (a conditioning prefix)
     const void* blen, int tail,
@@ -318,12 +330,14 @@ void launch_sol_route(
     int sink_s, int sink_e, int sink_qs, int sink_qe, int diag_lo, int diag_span,
     float scale_log2, cudaStream_t stream)
 {
+    const size_t w = (NTB + 31) / 32;
+    cudaMemsetAsync(blk_bits, 0, (size_t)B * H * NQ * w * sizeof(uint32_t), stream);
     dim3 grid((NQ + BQ - 1) / BQ, B * H);
     sol_route_kernel<<<grid, NTHREADS, 0, stream>>>(
         (const int8_t*)cen8, (const float*)cens, (const int8_t*)kciP,
         (const float*)kcs, (const __nv_bfloat16*)vcT, (const float*)vsc,
         (const float*)threshold,
-        (uint16_t*)blk_idx, (int32_t*)blk_cnt, (__nv_bfloat16*)o_part,
+        (uint32_t*)blk_bits, (int32_t*)blk_cnt, (__nv_bfloat16*)o_part,
         (float*)m_part, (float*)l_part, (float*)tok_ref, (uint32_t*)cand_bits, (const int32_t*)blen, tail,
         T, NTB, NPAD, NQ, sink_s, sink_e, sink_qs, sink_qe, diag_lo, diag_span,
         scale_log2);

@@ -58,7 +58,7 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
     const int8_t* __restrict__ qi, const float* __restrict__ qs,
     const int8_t* __restrict__ kiP, const float2* __restrict__ ksb,
     const int8_t* __restrict__ vTi, const float* __restrict__ vsc,
-    const uint16_t* __restrict__ blk_idx, const int32_t* __restrict__ blk_cnt,
+    const uint32_t* __restrict__ blk_bits, const int32_t* __restrict__ blk_cnt,
     const __nv_bfloat16* __restrict__ o_part, const float* __restrict__ m_part,
     const float* __restrict__ l_part,
     const uint32_t* __restrict__ tok_idx, const int32_t* __restrict__ tok_cnt, int n_tok,
@@ -105,8 +105,20 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
         qsc[1] = qs[bh_s + (int64_t)r1 * H] * scale_log2;
     }
 
-    const uint16_t* my_idx = blk_idx + (int64_t)(bh * full_NQ + q_block) * NTB;
+    const int W = (NTB + 31) / 32;
+    const uint32_t* my_bits = blk_bits + (int64_t)(bh * full_NQ + q_block) * W;
     const int n_blocks = blk_cnt[bh * full_NQ + q_block];
+    int bit_word = 0;
+    uint32_t bit_mask = 0;
+    auto next_block = [&]() -> int {
+        while (bit_mask == 0) {
+            if (bit_word >= W) return -1;
+            bit_mask = my_bits[bit_word++];
+        }
+        const int b = (bit_word - 1) * 32 + (__ffs(bit_mask) - 1);
+        bit_mask &= bit_mask - 1;
+        return b;
+    };
 
     // resume route's state: one (o, m, l) per (b, h, query block)
     float o_acc[NT][4];
@@ -143,13 +155,11 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
         }                                                                  \
     }
 
-    #pragma unroll
-    for (int st = 0; st < NSTAGE - 1; ++st) {
-        if (st < n_blocks) {
-            SOLX_STAGE(my_idx[st], st);
-        }
-        cp_commit();
+    int cur_block = (n_blocks > 0) ? next_block() : -1;
+    if (cur_block >= 0) {
+        SOLX_STAGE(cur_block, 0);
     }
+    cp_commit();
 
     auto compute_tile = [&](int cur, const float2* kb_src) {
         int32_t s_acc[NKT][4];
@@ -163,10 +173,10 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
 
     for (int kb = 0; kb < n_blocks; ++kb) {
         const int cur = kb % NSTAGE;
-        const int64_t cur_k0 = (int64_t)my_idx[kb] * BK;
-        const int ahead = kb + NSTAGE - 1;
-        if (ahead < n_blocks) {
-            SOLX_STAGE(my_idx[ahead], ahead % NSTAGE);
+        const int64_t cur_k0 = (int64_t)cur_block * BK;
+        const int next = next_block();
+        if (next >= 0) {
+            SOLX_STAGE(next, (kb + NSTAGE - 1) % NSTAGE);
         }
         cp_commit();
         cp_wait<NSTAGE - 1>();
@@ -174,6 +184,7 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
 
         compute_tile(cur, ksb + kp_base + cur_k0);
         __syncthreads();   // next iteration refills `cur`
+        cur_block = next;
     }
 #undef SOLX_STAGE
 
@@ -254,7 +265,7 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
 void launch_sol_exact(
     const void* qi, const void* qs, const void* kiP, const void* ksb,
     const void* vTi, const void* vsc,
-    const void* blk_idx, const void* blk_cnt,
+    const void* blk_bits, const void* blk_cnt,
     const void* o_part, const void* m_part, const void* l_part,
     const void* tok_idx, const void* tok_cnt, int n_tok, void* out,
     int B, int T, int Tp, int H, int NQ, int NTB,
@@ -266,7 +277,7 @@ void launch_sol_exact(
     sol_exact_kernel<TOut><<<grid, NTHREADS, 0, stream>>>(                             \
         (const int8_t*)qi, (const float*)qs, (const int8_t*)kiP, (const float2*)ksb,   \
         (const int8_t*)vTi, (const float*)vsc,                                         \
-        (const uint16_t*)blk_idx, (const int32_t*)blk_cnt,                             \
+        (const uint32_t*)blk_bits, (const int32_t*)blk_cnt,                            \
         (const __nv_bfloat16*)o_part, (const float*)m_part, (const float*)l_part,     \
         (const uint32_t*)tok_idx, (const int32_t*)tok_cnt, n_tok,                     \
         (TOut*)out, T, Tp, H, NTB, q_block_start, full_NQ, out_T, scale_log2)

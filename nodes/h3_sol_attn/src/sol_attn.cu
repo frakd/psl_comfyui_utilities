@@ -88,6 +88,7 @@ struct Plan {
         Tp = NTB * BLK;
         NPAD = ((NTB + 63) / 64) * 64;      // route reads pooled keys in 64-block groups
         NQ = (T + BLK - 1) / BLK;
+        const size_t W = (NTB + 31) / 32;
         const size_t bh = (size_t)B * H, tok = (size_t)B * T * H;
         size_t o = 0;
         auto take = [&](size_t bytes) { const size_t s = o; o = align16(o + bytes); return s; };
@@ -101,7 +102,7 @@ struct Plan {
         kcs     = take(bh * NPAD * sizeof(float));
         vcT     = take(bh * HD * NPAD * sizeof(uint16_t));
         thr     = take(bh * NQ * sizeof(float));
-        idx     = take(bh * NQ * NTB * sizeof(uint16_t));   // the only T^2 term
+        idx     = take(bh * NQ * W * sizeof(uint32_t));     // selected block bitmap, 1/8 of dense ids
         cnt     = take(bh * NQ * sizeof(int32_t));
         cen8    = take(bh * NQ * HD);
         cens    = take(bh * NQ * sizeof(float));
@@ -113,7 +114,7 @@ struct Plan {
         qmean   = take(bh * NQ * HD * sizeof(float));     // f32 query-block means (coarse branch, token routing)
         // token routing (empty at n_tok 0)
         const size_t on = n_tok > 0 ? 1 : 0;
-        const size_t NG = (NQ + sol::TOK_GROUP - 1) / sol::TOK_GROUP, W = (NTB + 31) / 32;
+        const size_t NG = (NQ + sol::TOK_GROUP - 1) / sol::TOK_GROUP;
         vRow    = 0;   // token tiles read V from vTi; no row-major workspace copy
         tokRef  = take(on * bh * NQ * sizeof(float));             // per query block (route)
         tokBits = take(on * bh * NQ * W * sizeof(uint32_t));
