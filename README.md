@@ -25,6 +25,7 @@ Typing `psl` or `personal` in the node search box filters out every node in this
 | [Memory Monitor Start / End](#memory-monitor-start--end) | 工作流首尾成对使用：系统级内存/显存曲线 + 最近 3 次日志，后台采样 |
 | [Audio Harshness Suppressor](#audio-harshness-suppressor) | ⚠️ 实验性：只在真正刺耳的那几帧压高频，整条轨道不闷（效果尚未调好） |
 | [Audio A/B Compare](#audio-ab-compare) | 两路音频合成一条左右分声道，戴耳机同时 A/B 对比 |
+| [Audio Styler](#audio-styler) | 预设风格化整条音频（电影感/现实/磁带/电话/Lo-fi），强度可调 + 节点内波形与实时试听 |
 | [Any Switch](#any-switch) | 可视化多路开关，勾选第几路输出第几路，或每趟随机一路 |
 | [MiniMax H3 AV LoRA Stack](#minimax-h3-av-lora-stack) | 给 H3 音视频模型叠 8 路 LoRA，每路各自调音频/视频权重 |
 | [MiniMax H3 Attention Output Stream](#minimax-h3-attention-output-stream) | 二采省显存：attention out_proj 按 chunk 写回残差，不再物化完整投影结果 |
@@ -90,6 +91,18 @@ Three things worth knowing: (1) when targeted cache clearing is on, the front en
 **中** —— 把两路音频合成一条左右分声道的对比音频：A 进左耳、B 进右耳，同一副耳机就能同时听两路做对比，不必来回切播放。核心已有的 `JoinAudioChannels` 在这个场景不合适（只收 mono、会把长边裁短、也不带预览），所以本节点自己实现：采样率不同时只把**较慢的一路上采样**到较快的一路（只升不降，不引入有损处理）；长度不同时短的一路**尾部补静音**而不裁剪——哪边先结束本身就是对比信息；多声道输入按均值下混；**不做响度匹配**，因为音量差也是对比对象。`swap_channels` 可以左右换边复听，用来排除人耳左右灵敏度差异带来的错觉。节点自带播放器，输出也能接 SaveAudio 存文件。
 
 **EN** — Merges two audio signals into one split-channel file: A to the left ear, B to the right, so you can audition both at once on the same headphones instead of flipping between plays. The built-in `JoinAudioChannels` doesn't fit this job (mono-only, truncates the longer side, no preview), so this node does it itself: when sample rates differ only the **lower-rate side is upsampled** toward the higher one (never downsampled — lossy processing would contaminate the comparison); when lengths differ the shorter side is **padded with silence** rather than cropped, since which one ends first is itself comparison information; multichannel input is averaged down; and **no loudness matching**, because a volume difference is also part of what you're comparing. `swap_channels` flips L/R so you can re-listen and rule out your ears' own left/right bias. Ships with an on-node player, and the output can go straight into SaveAudio.
+
+---
+
+### Audio Styler
+
+`nodes/audio_styler/` · `ui/audio_styler.js` · 分类 Category：`audio/style`
+
+**中** —— 按预设给整条音频"调味道"：`cinematic`（电影感：低切、8k 空气感、轻压缩、1.8s 大厅尾音）、`realism`（写实：轻低频、0.18s 短房间反射）、`retro_tape`（磁带：软饱和、9k 低通、0.9Hz 抖晃）、`telephone`（300–3400Hz 电话频带 + 重度压缩）、`lofi`（8bit 位深压缩、5k 低通、黑胶底噪）。每个预设是一个"性格"，`intensity` 从**中性**（20Hz–20kHz、无压缩、无伪影）对数插值到该预设的全强度——上一轮试听里"效果强过头"的问题就是往 0 拉；`reverb`（混响量，衰减长度与色彩随预设）、`saturation`（单位增益 tanh 软饱和，只压峰值不抬小信号）、`tone`（±6dB 明暗倾斜）、`loudness_db`（处理后信号的 RMS 目标，峰值经 ≈-0.5dBFS 软限幅）是四个绝对量，`mix` 是总干湿比，`mix=0` 严格透传原声。全程纯 PyTorch：STFT 频域 EQ、帧率包络的宽带压缩、FFT 分块卷积混响（合成 IR）、分数延迟抖晃、位深量化、带限底噪、RMS 归一，不依赖 ffmpeg。
+节点内嵌面板（`ui/audio_styler.js`）：上半画原声、下半画处理后波形（后端每次执行随 ui 负载下发 512 桶/声道 min-max 峰值），可分别播放两版做 A/B；「实时试听」用 Web Audio 按与后端 `derive_params` 镜像的同一套公式在浏览器里处理原声并循环播放，拖动滑条即时生效——这是近似实现，供调参手感用；试听端会先用 OfflineAudioContext 离线渲染整条湿声链、实测 RMS 并把监听电平对齐到 `loudness_db` 目标（干声不缩放，与后端一致）。最终音频以节点输出为准。已知限制：响度用 RMS 而非 LUFS 真积分；混响为合成 IR（非真实冲激响应）；预览与后端在某些音色细节（如卷积、压缩检测）上存在差异。预设与六个滑条全部内嵌在节点面板里（原生 widget 被隐藏，但值照常写回 prompt），参数不变时正常命中 ComfyUI 缓存、本节点不重跑；面板会把最近一次执行结果存到 localStorage，刷新页面后可恢复波形（temp 文件被清理时播放会提示重跑）。15 秒音频在 CPU 上约 0.1–0.3 秒。
+
+**EN** — Styles a whole track from presets: `cinematic` (low-cut, 8k air, gentle compression, 1.8 s hall tail), `realism` (slight low bump, 0.18 s room), `retro_tape` (soft saturation, 9k low-pass, 0.9 Hz wow), `telephone` (300–3400 Hz band + heavy compression), `lofi` (8-bit crush, 5k low-pass, vinyl hiss). Each preset is a character and `intensity` interpolates from **neutral** (20 Hz–20 kHz, no compression, no artefacts) up to its full strength — the remedy for the "effects are too strong" problem from the listening pass is simply pulling it toward 0. `reverb` (amount; decay length and colour come from the preset), `saturation` (unity-gain tanh soft saturation — peaks bend, quiet parts keep their level), `tone` (±6 dB tilt) and `loudness_db` (target RMS of the processed signal, peaks rounded by a ≈ -0.5 dBFS soft limiter) are absolute amounts; `mix` is the overall dry/wet and `mix=0` passes the original through exactly. Everything is plain PyTorch — STFT-domain EQ, frame-rate broadband compression, chunked FFT-convolution reverb with synthetic IRs, fractional-delay wow, bit-depth quantisation, band-limited hiss and RMS normalisation — no ffmpeg.
+The in-node panel (`ui/audio_styler.js`) draws the input waveform on top and the processed one below (the back end ships 512 min/max buckets per channel with every run's UI payload) and can play either version for an A/B listen. "Live audition" runs the input through a Web Audio chain that mirrors `derive_params` one-to-one and loops it, so moving a slider is audible immediately — an approximation for dialling things in. Before playback it renders the wet chain through an OfflineAudioContext, measures the RMS and aligns the monitoring level to the `loudness_db` target, leaving the dry signal unscaled exactly like the back end; the node output is the final word. Known limits: loudness is RMS rather than integrated LUFS; the reverb is a synthetic IR; the preview and the back end differ in tone details (convolution, compression detection) by ear. The preset pills and all six sliders live inside the node panel (native widgets are hidden but still write their values into the prompt), so unchanged settings hit ComfyUI's cache normally and the node does not re-run. The panel keeps the last result in localStorage and restores the waveform after a page reload (playback warns to re-run if the temp files were cleaned). A 15-second clip takes about 0.1–0.3 s on CPU.
 
 ---
 
@@ -312,6 +325,7 @@ __init__.py                 注册入口 WEB_DIRECTORY=./ui · registration entr
 nodes/                      节点后端 node back ends
   audio_filter/             Harshness Suppressor 及其 DSP 实现与脱离服务端可跑的测试
                             suppressor + its DSP core and tests that run without a server
+  audio_styler/             Audio Styler 的预设与 DSP 实现 preset definitions & DSP core
 ui/                         各节点的前端脚本 front-end scripts, served under /extensions/<pack name>/
 tests/                      脱离服务端可跑的节点单测 node unit tests that run without a server
 docs/model_reroute.md       Model Reroute 的用法、限制与兼容性表

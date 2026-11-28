@@ -2,6 +2,7 @@ from .ab_audio_compare import AudioABCompare
 from .any_switch import AnySwitch
 from .aspect_ratio_selector import AspectRatioSelectorNode
 from .audio_filter import AudioHarmonicNotch, AudioHarshnessSuppressor, AudioReferenceDePercuss
+from .audio_styler import AudioStyler
 from .cached_clip_text_encode import CachedCLIPTextEncode
 from .deep_vram_cleanup import DeepVRAMCleanup
 from .h3_av_lora import MiniMaxH3AVLoRAStack
@@ -29,6 +30,7 @@ _NODE_CLASSES = (
     AudioHarmonicNotch,
     AudioReferenceDePercuss,
     AudioABCompare,
+    AudioStyler,
     CachedCLIPTextEncode,
     AnySwitch,
     MiniMaxH3AVLoRAStack,
