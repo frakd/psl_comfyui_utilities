@@ -9,7 +9,26 @@ the exact-output stage accepts a query-block range and an output row stride so
 the node can build the H3 residual stream chunk by chunk instead of allocating
 the full `[tokens, 56, 128]` attention output.
 
-## Build
+## Auto build
+
+`h3_kernel_stream.py` builds this extension on first execution by default:
+
+- cache key: platform, Python ABI, PyTorch/CUDA version, target GPU
+  architectures and a hash of these sources;
+- cache root: `%LOCALAPPDATA%\psl_comfyui_utilities\h3_sol_attn` on Windows,
+  `$XDG_CACHE_HOME/psl_comfyui_utilities/h3_sol_attn` otherwise; override with
+  `PSL_H3_CUDA_CACHE`;
+- architecture override: `PSL_H3_CUDA_ARCHS` (for example `8.9` or `8.9;12.0`);
+- compiler logs: `PSL_H3_BUILD_VERBOSE=1`;
+- requirements: CUDA Toolkit and, on Windows, MSVC Build Tools. Torch's
+  `cpp_extension` cache is not used; each environment/source combination gets
+  its own build directory.
+- set `auto_build=false` on the node to require a manual build instead.
+
+A first build of these eight translation units took about 11 seconds on a
+16-core Windows machine with sm_89. Other CPUs/architectures take longer.
+
+## Manual build
 
 The binary is deliberately not committed. Build it against the same Python,
 PyTorch and CUDA runtime that ComfyUI uses:

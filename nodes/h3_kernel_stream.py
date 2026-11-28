@@ -9,9 +9,10 @@ the adaLN scale/shift per qkv producer chunk, and norm2+adaLN+MLP per token chun
 with an immediate gated residual write, so neither the full normed h nor the full
 MLP output ever exists.
 
-There is intentionally no fallback: if the private extension is missing, the
-installed comfy_kitchen doesn't match the vendored workspace layout, or the
-official sparse closure is absent, the node raises.
+There is intentionally no fallback: if auto_build is disabled and the private
+extension is missing, auto-build fails, the installed comfy_kitchen doesn't match
+the vendored workspace layout, or the official sparse closure is absent, the
+node raises.
 """
 
 import logging
@@ -21,6 +22,7 @@ import torch
 
 from comfy_api.latest import io
 
+from .h3_sol_attn.auto_build import load_extension
 from .h3_stream_attention import (
     _minimax_ops,
     _release_chunk_factory,
@@ -45,15 +47,11 @@ def _official_ck():
     return ck
 
 
-def _extension():
+def _extension(auto_build=True):
     try:
-        from .h3_sol_attn import psl_sol_attn
-    except ImportError as exc:
-        raise RuntimeError(
-            f"{_NODE} requires the private psl_sol_attn extension. "
-            "Run nodes/h3_sol_attn/setup.py build_ext --inplace with ComfyUI's Python."
-        ) from exc
-    return psl_sol_attn
+        return load_extension(auto_build=auto_build)
+    except RuntimeError as exc:
+        raise RuntimeError(f"{_NODE}: {exc}") from exc
 
 
 def _vscale_of(vamax, ck):
@@ -278,9 +276,9 @@ def _make_block_forward(mod_row, producer_chunk, mlp_chunk, out_chunk, release_c
     return forward
 
 
-def _install_kernel(model, producer_chunk, out_chunk, mlp_chunk, release_cache, unload_models, verbose, debug_memory):
-    _extension()
+def _install_kernel(model, producer_chunk, out_chunk, mlp_chunk, release_cache, unload_models, verbose, debug_memory, auto_build=True):
     _official_ck()
+    _extension(auto_build)
     if unload_models:
         import comfy.model_management
         comfy.model_management.unload_all_models()
@@ -316,9 +314,9 @@ def _install_kernel(model, producer_chunk, out_chunk, mlp_chunk, release_cache, 
     if verbose:
         logging.info(
             "[%s] patched %d H3 blocks, producer_chunk=%d, mlp_chunk=%d, out_chunk=%d, "
-            "unload_models=%s, release_cache=%s, debug_memory=%s",
+            "unload_models=%s, release_cache=%s, debug_memory=%s, auto_build=%s",
             _NODE, len(blocks), producer_chunk, mlp_chunk, out_chunk,
-            bool(unload_models), bool(release_cache), bool(debug_memory),
+            bool(unload_models), bool(release_cache), bool(debug_memory), bool(auto_build),
         )
     if release_cache:
         import comfy.model_prefetch
@@ -350,8 +348,9 @@ class MiniMaxH3AttentionKernelStream(io.ComfyNode):
                 "node. Applies norm1+adaLN per qkv producer chunk, streams the Sol-Attn exact "
                 "output by query-block range, and applies norm2+adaLN+MLP per token chunk, so the "
                 "full normed h, the full MLP output and the full [tokens, 56, 128] attention output "
-                "are never allocated. It replaces KJNodes' MiniMax H3 Chunk FeedForward. No fallback: "
-                "missing kernel, version mismatch or a non-sparse call raises."
+                "are never allocated. It replaces KJNodes' MiniMax H3 Chunk FeedForward. The private "
+                "kernel auto-builds on first execution unless auto_build is disabled. No fallback: "
+                "build failure, version mismatch or a non-sparse call raises."
             ),
             is_experimental=True,
             search_aliases=["kernel stream", "sol attn", "h3 kernel", "minimax"],
@@ -420,16 +419,26 @@ class MiniMaxH3AttentionKernelStream(io.ComfyNode):
                             "after MLP for every block. Resets torch's block peak each block; use it "
                             "only to locate the peak phase.",
                 ),
+                io.Boolean.Input(
+                    "auto_build",
+                    default=True,
+                    optional=True,
+                    tooltip="Build psl_sol_attn on first execution when the .pyd is missing. The "
+                            "cache is isolated by Python/PyTorch/CUDA/GPU arch/source hash. Requires "
+                            "CUDA Toolkit and, on Windows, MSVC Build Tools; disable to build manually.",
+                ),
             ],
             outputs=[io.Model.Output("model", display_name="model")],
         )
 
     @classmethod
     def execute(cls, model, producer_chunk=2048, out_chunk=8192, mlp_chunk=4096,
-                unload_models=True, release_cache=True, verbose=False, debug_memory=False):
+                unload_models=True, release_cache=True, verbose=False, debug_memory=False,
+                auto_build=True):
         return io.NodeOutput(
             _install_kernel(
                 model, int(producer_chunk), int(out_chunk), int(mlp_chunk),
                 bool(release_cache), bool(unload_models), bool(verbose), bool(debug_memory),
+                bool(auto_build),
             )
         )
