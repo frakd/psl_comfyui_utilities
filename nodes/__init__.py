@@ -7,6 +7,7 @@ from .cached_clip_text_encode import CachedCLIPTextEncode
 from .deep_vram_cleanup import DeepVRAMCleanup
 from .h3_av_lora import MiniMaxH3AVLoRAStack
 from .h3_prompt_weight import MiniMaxH3ImagePromptWeightPreset
+from .h3_seam_guide import MiniMaxH3SeamGuide
 from .h3_stream_attention import MiniMaxH3AttentionOutputStream
 from .image_container import ImageContainer
 from .lora_step_schedule import PSLLoRAStepSchedule
@@ -35,6 +36,7 @@ _NODE_CLASSES = (
     AnySwitch,
     MiniMaxH3AVLoRAStack,
     MiniMaxH3AttentionOutputStream,
+    MiniMaxH3SeamGuide,
     MiniMaxH3ImagePromptWeightPreset,
     AspectRatioSelectorNode,
     ModelReroute,
