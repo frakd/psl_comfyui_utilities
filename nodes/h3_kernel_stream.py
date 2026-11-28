@@ -205,6 +205,63 @@ def _log_mem(block_index, phase, device):
     )
 
 
+def _make_final_forward(final_chunk):
+    """Chunk the target-video rows through FinalLayer's fp32 modulation/head.
+
+    The stock forward materializes `norm(x[a:b])` for the whole target video as
+    fp32 before the output head. At 3MP that is the largest per-step tail
+    allocation. Each token row is independent here, so stream it exactly like
+    the MLP chunks.
+    """
+
+    def forward(self, x, t_emb, video_seg, audio_seg, sigma, sample_sigmas, grids):
+        from comfy.ldm.minimax.model import _mod_row, _pdd_head
+
+        shift, scale = self.adaln_proj(t_emb)
+        steps = self.pdd_steps
+        start = stop = None
+        if steps > 1:
+            if sample_sigmas is None:
+                raise ValueError("MiniMax H3 PDD heads need the sampler's sigma schedule")
+            i = int((sample_sigmas - sigma).abs().argmin())
+            sigma_next = sample_sigmas[min(i + 1, sample_sigmas.shape[0] - 1)]
+            start, stop = (
+                min(range(steps + 1), key=lambda k: abs(grids[0][k] - float(s)))
+                for s in (sigma, sigma_next)
+            )
+            start = min(start, steps - 1)
+            stop = max(stop, start + 1)
+
+        def stream(head, seg, grid):
+            if head is None:
+                return None
+            a, b, row = seg
+            n = max(0, b - a)
+            out = torch.empty(
+                (n, head.weight.shape[0] // steps),
+                dtype=torch.float32,
+                device=x.device,
+            )
+            for c in range(0, n, final_chunk):
+                c2 = min(c + final_chunk, n)
+                row_c = row[c:c2] if torch.is_tensor(row) and row.ndim else row
+                h = self.norm(x[a + c:a + c2])
+                h = (
+                    h * (1.0 + _mod_row(scale, row_c, scale.dtype))
+                    + _mod_row(shift, row_c, shift.dtype)
+                ).to(torch.float32)
+                y = head(h) if steps == 1 else _pdd_head(head, h, grid, start, stop)
+                out[c:c2].copy_(y)
+            return out
+
+        return [
+            stream(head, seg, grid)
+            for head, seg, grid in zip((self.video_out, self.audio_out), (video_seg, audio_seg), grids)
+        ]
+
+    return forward
+
+
 def _make_block_forward(mod_row, producer_chunk, mlp_chunk, out_chunk, release_cache, verbose, report=None, debug_memory=False):
     def forward(block, x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None):
         if attention is None:
@@ -281,7 +338,7 @@ def _make_block_forward(mod_row, producer_chunk, mlp_chunk, out_chunk, release_c
     return forward
 
 
-def _install_kernel(model, producer_chunk, out_chunk, mlp_chunk, release_cache, unload_models, verbose, debug_memory, auto_build=True):
+def _install_kernel(model, producer_chunk, out_chunk, mlp_chunk, final_chunk, release_cache, unload_models, verbose, debug_memory, auto_build=True):
     _official_ck()
     _extension(auto_build)
     if unload_models:
@@ -316,11 +373,19 @@ def _install_kernel(model, producer_chunk, out_chunk, mlp_chunk, release_cache, 
                 block,
             ),
         )
+    if final_chunk > 0:
+        final_layer = getattr(diffusion_model, "final_layer", None)
+        if final_layer is None:
+            raise ValueError(f"{_NODE}: H3 diffusion model has no final_layer to chunk")
+        patched.add_object_patch(
+            "diffusion_model.final_layer.forward",
+            types.MethodType(_make_final_forward(final_chunk), final_layer),
+        )
     if verbose:
         logging.info(
             "[%s] patched %d H3 blocks, producer_chunk=%d, mlp_chunk=%d, out_chunk=%d, "
-            "unload_models=%s, release_cache=%s, debug_memory=%s, auto_build=%s",
-            _NODE, len(blocks), producer_chunk, mlp_chunk, out_chunk,
+            "final_chunk=%d, unload_models=%s, release_cache=%s, debug_memory=%s, auto_build=%s",
+            _NODE, len(blocks), producer_chunk, mlp_chunk, out_chunk, final_chunk,
             bool(unload_models), bool(release_cache), bool(debug_memory), bool(auto_build),
         )
     if release_cache:
@@ -393,6 +458,17 @@ class MiniMaxH3AttentionKernelStream(io.ComfyNode):
                             "remove that node, or keep mlp_chunk at or below its seq_threshold to "
                             "avoid double chunking.",
                 ),
+                io.Int.Input(
+                    "final_chunk",
+                    default=4096,
+                    min=0,
+                    max=131072,
+                    step=64,
+                    optional=True,
+                    tooltip="Target-video rows per FinalLayer chunk. The stock final layer turns the "
+                            "whole target-video hidden state into fp32 before its output head; at 3MP "
+                            "that is the largest per-step tail peak. 0 disables this patch.",
+                ),
                 io.Boolean.Input(
                     "unload_models",
                     default=True,
@@ -437,12 +513,12 @@ class MiniMaxH3AttentionKernelStream(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, model, producer_chunk=2048, out_chunk=8192, mlp_chunk=4096,
+    def execute(cls, model, producer_chunk=2048, out_chunk=8192, mlp_chunk=4096, final_chunk=4096,
                 unload_models=True, release_cache=True, verbose=False, debug_memory=False,
                 auto_build=True):
         return io.NodeOutput(
             _install_kernel(
-                model, int(producer_chunk), int(out_chunk), int(mlp_chunk),
+                model, int(producer_chunk), int(out_chunk), int(mlp_chunk), int(final_chunk),
                 bool(release_cache), bool(unload_models), bool(verbose), bool(debug_memory),
                 bool(auto_build),
             )
