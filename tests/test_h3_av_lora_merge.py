@@ -22,6 +22,32 @@ except ImportError:
     raise SystemExit(0)
 
 # ---- stubs -----------------------------------------------------------------
+# 桩只在加载 h3_av_lora.py 期间占用 sys.modules，加载完立即还原：pytest 默认
+# 单进程收集所有测试文件，桩若常驻会把真实的 comfy 包遮蔽，排在后面的测试
+# （lora_step_schedule 等）加载节点时会找不到 CallbacksMP 等真实符号。
+_STUBBED_NAMES = (
+    "comfy",
+    "comfy.weight_adapter",
+    "comfy.patcher_extension",
+    "comfy.model_management",
+    "comfy.lora",
+    "comfy.lora_convert",
+    "comfy.utils",
+    "folder_paths",
+    "comfy_api",
+    "comfy_api.latest",
+)
+_PREVIOUS_MODULES = {name: sys.modules.get(name) for name in _STUBBED_NAMES}
+
+
+def _restore_modules():
+    for name, previous in _PREVIOUS_MODULES.items():
+        if previous is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = previous
+
+
 comfy = types.ModuleType("comfy")
 comfy.__path__ = []
 sys.modules["comfy"] = comfy
@@ -93,7 +119,11 @@ sys.modules["comfy_api.latest"] = latest
 
 spec = importlib.util.spec_from_file_location("h3_av_lora", NODES_DIR / "h3_av_lora.py")
 h3 = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(h3)
+try:
+    spec.loader.exec_module(h3)
+finally:
+    # 被测模块已经把桩对象绑定进自己的全局，还原 sys.modules 不影响后续断言。
+    _restore_modules()
 
 # ---- helpers ---------------------------------------------------------------
 torch.manual_seed(0)

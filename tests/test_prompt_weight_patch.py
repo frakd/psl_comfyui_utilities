@@ -29,6 +29,27 @@ except ImportError:
 
 # prompt_weight.py 只依赖 comfy 的 WrappersMP 和 comfy_api.latest.io 的基类；
 # 这里桩掉它们，直接测试 attention override。
+# 桩只在加载被测模块期间占用 sys.modules，加载完立即还原：pytest 默认单进程
+# 收集所有测试文件，桩若常驻会把真实的 comfy/comfy_api 遮蔽，排在后面的测试
+# 加载节点时就会找不到 io.Schema 等真实符号（收集期 AttributeError）。
+_STUBBED_NAMES = (
+    "comfy",
+    "comfy.patcher_extension",
+    "comfy_api",
+    "comfy_api.latest",
+    "comfy_api.latest.io",
+)
+_PREVIOUS_MODULES = {name: sys.modules.get(name) for name in _STUBBED_NAMES}
+
+
+def _restore_modules():
+    for name, previous in _PREVIOUS_MODULES.items():
+        if previous is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = previous
+
+
 comfy = types.ModuleType("comfy")
 comfy.__path__ = []
 patcher = types.ModuleType("comfy.patcher_extension")
@@ -67,7 +88,11 @@ sys.modules["psl_weight_test"] = pkg
 spec = importlib.util.spec_from_file_location("psl_weight_test.prompt_weight", NODES_DIR / "prompt_weight.py")
 mod = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = mod
-spec.loader.exec_module(mod)
+try:
+    spec.loader.exec_module(mod)
+finally:
+    # 被测模块已经把桩对象绑定进自己的全局，还原 sys.modules 不影响后续断言。
+    _restore_modules()
 
 
 def passthrough(q, k, v, heads, mask=None, **kwargs):
