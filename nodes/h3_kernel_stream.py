@@ -25,7 +25,6 @@ from comfy_api.latest import io
 from .h3_sol_attn.auto_build import load_extension
 from .h3_stream_attention import (
     _minimax_ops,
-    _release_chunk_factory,
     _sparse_patch_from_attention,
 )
 
@@ -68,8 +67,8 @@ def _ksums_of(ws, p, bh, hd):
 def _run_chunked(
     qkv_chunks, t, h, rope_freqs, qk_norm_weights,
     tau, sink_blocks, sink_q_blocks, token_aug,
-    h_ref, target_passes, out_chunk, on_chunk,
-    kmean=None, vscale=None,
+    out_chunk, on_chunk,
+    kmean=None, vscale=None, kmean_out=None, vscale_out=None,
 ):
     """Build the official workspace, prepare once, then emit exact-range chunks.
 
@@ -92,12 +91,11 @@ def _run_chunked(
     ws = torch.empty(int(p["total"]), dtype=torch.uint8, device=dev)
     stream = torch.cuda.current_stream(dev).cuda_stream
     width = 3 * h * d
-    factory = _release_chunk_factory(h_ref, target_passes, qkv_chunks)
 
     def produce(km, vsc):
         ext.producer_begin(ws.data_ptr(), 1, t, h, int(token_aug), stream)
         t0 = 0
-        for chunk in factory():
+        for chunk in qkv_chunks():
             m = chunk.shape[-2]
             if t0 % 64 and m:
                 raise ValueError(f"{_NODE}: qkv chunk starts must be 64-aligned")
@@ -129,7 +127,9 @@ def _run_chunked(
     produce(kmean, vscale)
 
     sink, sink_q = ck._sink_pair(sink_blocks), ck._sink_pair(sink_q_blocks)
-    kmean_next = torch.empty(h, d, device=dev, dtype=torch.float32)
+    kmean_next = kmean_out if kmean_out is not None else torch.empty(
+        h, d, device=dev, dtype=torch.float32,
+    )
     vamax = torch.empty(h, d, device=dev, dtype=torch.float32)
     scale = d ** -0.5
     ext.prepare(
@@ -151,7 +151,11 @@ def _run_chunked(
         on_chunk(out.view(out_T, h * d), q_block_start * 64, out_T)
         del out
 
-    return kmean_next, _vscale_of(vamax, ck)
+    vscale_next = _vscale_of(vamax, ck)
+    if vscale_out is not None:
+        vscale_out.copy_(vscale_next)
+        vscale_next = vscale_out
+    return kmean_next, vscale_next
 
 
 def _add_gated_chunk(x, gate, segments, start, out, mod_row):
@@ -291,8 +295,24 @@ def _make_block_forward(mod_row, producer_chunk, mlp_chunk, out_chunk, release_c
         key = (block_index, n, tuple(transformer_options.get("uuids", ())))
         pooled = patch.pooled.get(key)
         first = pooled is None
+        if first:
+            # These stats are read on the next step. Allocating them inside the
+            # malloc graph would leave graph-owned tensors in patch.pooled.
+            import comfy.model_prefetch
+            with comfy.model_prefetch.pause_malloc_graph():
+                pooled = (
+                    torch.empty(
+                        (block.attn.heads, block.attn.head_dim),
+                        dtype=torch.float32,
+                        device=x.device,
+                    ),
+                    torch.empty(
+                        (block.attn.heads, block.attn.head_dim),
+                        dtype=torch.float32,
+                        device=x.device,
+                    ),
+                )
         sink, sink_q = patch.sinks(transformer_options, n)
-        h_ref = []
 
         def qkv_chunks():
             for i in range(0, n, producer_chunk):
@@ -310,8 +330,10 @@ def _make_block_forward(mod_row, producer_chunk, mlp_chunk, out_chunk, release_c
             qkv_chunks, n, block.attn.heads, rope_freqs,
             (block.attn.q_norm.weight, block.attn.k_norm.weight),
             patch.tau, list(sink), list(sink_q), patch.extra_tokens,
-            h_ref, 2 if first else 1, out_chunk, on_chunk,
-            *((pooled[0], pooled[1]) if pooled is not None else (None, None)),
+            out_chunk, on_chunk,
+            kmean=None if first else pooled[0],
+            vscale=None if first else pooled[1],
+            kmean_out=pooled[0], vscale_out=pooled[1],
         )
         patch.pooled[key] = (kmean_next, vscale_next)
         if verbose and report is not None and not report["streamed"]:

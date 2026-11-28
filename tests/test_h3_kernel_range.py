@@ -61,10 +61,9 @@ def case(t, h, sizes, token_aug, sinks, seed):
     kmean_next = vscale_next = None
     for out_chunk in (64, 128, 256):
         got = []
-        h_ref = [torch.empty(1, device=dev)]
         kmean_next, vscale_next = _run_chunked(
             lambda: iter(chunks), t, h, freqs, (qw, kw), tau, sinks[0], sinks[1], token_aug,
-            h_ref, 2, out_chunk, lambda out, start, n: got.append(out.clone()),
+            out_chunk, lambda out, start, n: got.append(out.clone()),
         )
         torch.cuda.synchronize()
         cat = torch.cat(got, dim=0).view(1, t, h, d)
@@ -75,13 +74,11 @@ def case(t, h, sizes, token_aug, sinks, seed):
               f"max={diff.max().item():.6g}")
         check(f"t={t} aug={token_aug} chunk={out_chunk}: mean diff", diff.mean().item() <= 2e-5,
               f"mean={diff.mean().item():.6g}")
-        check(f"t={t} aug={token_aug} chunk={out_chunk}: h released", not h_ref)
 
     got = []
-    h_ref = [torch.empty(1, device=dev)]
     _run_chunked(
         lambda: iter(chunks), t, h, freqs, (qw, kw), tau, sinks[0], sinks[1], token_aug,
-        h_ref, 1, 128, lambda out, start, n: got.append(out.clone()),
+        128, lambda out, start, n: got.append(out.clone()),
         kmean_next, vscale_next,
     )
     torch.cuda.synchronize()
@@ -89,7 +86,6 @@ def case(t, h, sizes, token_aug, sinks, seed):
     diff = (cat.float() - full.float()).abs()
     check(f"t={t} aug={token_aug} cached stats: max diff", diff.max().item() <= 1e-2,
           f"max={diff.max().item():.6g}")
-    check(f"t={t} aug={token_aug} cached stats: h released", not h_ref)
 
 
 case(256, 2, [64, 64, 64, 64], 0, ([0, 0], [0, 0]), 0)
