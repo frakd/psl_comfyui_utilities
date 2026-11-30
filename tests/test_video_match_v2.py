@@ -444,11 +444,15 @@ def test_seam_matches_fine_texture_energy():
     target = _seam_target([1.0] * 6, noise=0.015)
 
     out = _run(reference, target, stat_mode="seam", fade_out=8)
-    ref_y = reference[-1] @ torch.tensor([0.2126, 0.7152, 0.0722])
+    luma_w = torch.tensor([0.2126, 0.7152, 0.0722])
+    ref_y = reference[-1] @ luma_w
     ref_l = _TO_SPACE(reference[-1])[..., 0]
+    ref_g1 = Node._blur2d(ref_y, 1.0)
+    ref_b0 = ref_y - ref_g1
+    ref_b1 = ref_g1 - Node._blur2d(ref_y, 2.0)
 
     def ratios(frame):
-        return Node._band_ratio(ref_y, frame @ torch.tensor([0.2126, 0.7152, 0.0722]), ref_l,
+        return Node._band_ratio(ref_b0, ref_b1, frame @ luma_w, ref_l,
                                 _TO_SPACE(frame)[..., 0])[0]
 
     assert ratios(target[0])[0] < 0.93

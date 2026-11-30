@@ -419,7 +419,8 @@ class PSLAdvancedVideoMatchV2(io.ComfyNode):
         prev_std = 0.0
         flags = []
         for frame in video:
-            thumb = cls._downscale(frame.to(device), (hs, ws))
+            # 缩略图在 CPU 侧做, 只把小张量传到 device, 避免整帧过 PCIe
+            thumb = cls._downscale(frame, (hs, ws)).to(device)
             thumb = thumb - thumb.mean(dim=(0, 1), keepdim=True)
             thumb_std = float(thumb.std())
             if prev is not None:
@@ -705,13 +706,15 @@ class PSLAdvancedVideoMatchV2(io.ComfyNode):
         return F.conv2d(v, k.view(1, 1, -1, 1))[0, 0]
 
     @classmethod
-    def _band_ratio(cls, ref_y, img_y, ref_l, img_l):
-        """静态像素上 0-1px / 1-2px 两个频段的幅度比 sqrt(E_ref/E_img), 以及静态像素占比。"""
+    def _band_ratio(cls, ref_b0, ref_b1, img_y, ref_l, img_l):
+        """静态像素上 0-1px / 1-2px 两个频段的幅度比 sqrt(E_ref/E_img), 以及静态像素占比。
+
+        ref_b0/ref_b1 是参考末帧预计算好的两个频段, 测量循环里不再重复滤波参考侧。"""
         static = ((img_l - ref_l).abs() < _SEAM_STATIC_DL).float()
-        ref_g, img_g = cls._blur2d(ref_y, 1.0), cls._blur2d(img_y, 1.0)
+        img_g = cls._blur2d(img_y, 1.0)
         ratios = []
-        for ref_b, img_b in ((ref_y - ref_g, img_y - img_g),
-                             (ref_g - cls._blur2d(ref_y, 2.0), img_g - cls._blur2d(img_y, 2.0))):
+        for ref_b, img_b in ((ref_b0, img_y - img_g),
+                             (ref_b1, img_g - cls._blur2d(img_y, 2.0))):
             e_ref = float(((ref_b * static) ** 2).sum())
             e_img = float(((img_b * static) ** 2).sum())
             ratios.append(math.sqrt(e_ref / max(e_img, 1e-12)))
@@ -736,9 +739,12 @@ class PSLAdvancedVideoMatchV2(io.ComfyNode):
 
     @classmethod
     def _execute_seam(cls, ref, vid, overlap_frames, fade_out, intensity,
-                      highlight_protect, tgt_cuts):
+                      highlight_protect):
         """重叠区取参考视频; 从接缝起把明度从参考末尾电平平滑过渡回目标自身,
-        并对齐细频段纹理能量。所有量都从画面实测, 修正量随 smoothstep 回落到 0。"""
+        并对齐细频段纹理能量。所有量都从画面实测, 修正量随 smoothstep 回落到 0。
+
+        逐帧流式处理: 只有过渡窗口内的目标帧上 GPU, 结果直接写入输出缓冲切片;
+        输入保持原 dtype (fp16/bf16 不整段上转 fp32), 输出统一 fp32。"""
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         B, H, W, _ = vid.shape
         ref_n = ref.shape[0]
@@ -746,6 +752,7 @@ class PSLAdvancedVideoMatchV2(io.ComfyNode):
         luma_w = torch.tensor(_SRGB_LUMA, device=device)
         fit = cls._fit_size(H, W)
         intensity = float(intensity)
+        fade = max(1, int(fade_out))
 
         seam = max(0, min(int(overlap_frames), B))
         if seam > ref_n:
@@ -754,15 +761,17 @@ class PSLAdvancedVideoMatchV2(io.ComfyNode):
                 "frames are taken from the reference and must be present there"
             )
         # 重叠区已包含在参考帧里, 输出只保留参考 + 接缝之后的目标帧
-        output = torch.empty(ref_n + B - seam, H, W, 3, dtype=ref.dtype, device=ref.device)
-        output[:ref_n] = ref
+        output = torch.empty(ref_n + B - seam, H, W, 3, dtype=torch.float32,
+                             device=ref.device)
+        output[:ref_n] = ref   # 拷贝时顺带转 fp32, 不产生整段上转副本
 
         n = B - seam
         if n == 0:
             return output
 
         def frame_luma(frame):
-            return float(to_space(cls._downscale(frame.to(device), fit))[..., 0].mean())
+            # 缩略图在 CPU 侧做, 只把小张量传到 device
+            return float(to_space(cls._downscale(frame, fit).to(device))[..., 0].mean())
 
         ref_luma = torch.tensor(
             [frame_luma(ref[t]) for t in range(ref_n - min(_SEAM_REF_FRAMES, ref_n), ref_n)])
@@ -777,31 +786,41 @@ class PSLAdvancedVideoMatchV2(io.ComfyNode):
             return output
 
         t = torch.arange(n, dtype=torch.float32)
-        u = (t / max(1, int(fade_out))).clamp(0, 1)
+        u = (t / fade).clamp(0, 1)
         s = u * u * (3.0 - 2.0 * u)
         w = 1.0 - s
-        # 目标内接缝后的首个硬切处结束: 切镜后的画面不该带着接缝修正
-        for k in range(seam, B - 1):
-            if bool(tgt_cuts[k]):
-                w[k + 1 - seam:] = 0.0
+        # 目标内接缝后的首个硬切处结束: 切镜后的画面不该带着接缝修正。
+        # w 在过渡窗口外已为 0, 只扫窗口内相邻帧, 不做整段场景检测。
+        win_end = min(B, seam + fade + 1)
+        cuts = cls._scene_cuts(vid[seam:win_end], device)
+        for k in range(cuts.shape[0]):
+            if bool(cuts[k]):
+                w[k + 1:] = 0.0
                 break
         steady = float(raw[min(_SEAM_SETTLE_FRAMES, n - 1):].median())
         shift = ((t_ref + (steady - t_ref) * s - raw) * w * intensity).clamp(
             -_SEAM_MAX_SHIFT, _SEAM_MAX_SHIFT)
 
-        # 1. 接缝后前几帧: 先做明度过渡, 用它们与参考末帧的静止像素测纹理能量比
-        measure_n = min(_SEAM_GAIN_FRAMES, n)
-        ref_last = ref[-1].to(device)
+        # 参考末帧与它的两个细频段是常量, 预计算一次供测量循环复用
+        ref_last = ref[-1].to(device=device, dtype=torch.float32)
         ref_y = ref_last @ luma_w
         ref_l = to_space(ref_last)[..., 0]
+        ref_g1 = cls._blur2d(ref_y, 1.0)
+        ref_b0 = ref_y - ref_g1
+        ref_b1 = ref_g1 - cls._blur2d(ref_y, 2.0)
+
+        # 1. 接缝后前几帧: 先做明度过渡, 用它们与参考末帧的静止像素测纹理能量比
+        measure_n = min(_SEAM_GAIN_FRAMES, n)
         ratios, fracs, pending = [], [], []
         for j in range(measure_n):
-            out = cls._tone_shift(vid[seam + j].to(device), shift[j], highlight_protect,
-                                  to_space, from_space)
-            r, frac = cls._band_ratio(ref_y, out @ luma_w, ref_l, to_space(out)[..., 0])
+            out = cls._tone_shift(vid[seam + j].to(device=device, dtype=torch.float32),
+                                  shift[j], highlight_protect, to_space, from_space)
+            r, frac = cls._band_ratio(ref_b0, ref_b1, out @ luma_w, ref_l,
+                                      to_space(out)[..., 0])
             ratios.append(r)
             fracs.append(frac)
             pending.append(out)
+        del ref_y, ref_l, ref_g1, ref_b0, ref_b1, ref_last
         valid = [r for r, f in zip(ratios, fracs) if f >= _SEAM_STATIC_MIN]
         if valid:
             clamp = lambda v: float(v.median().clamp(_SEAM_GAIN_MIN, _SEAM_GAIN_MAX))
@@ -812,8 +831,12 @@ class PSLAdvancedVideoMatchV2(io.ComfyNode):
         gains = (gain0, gain1)
 
         def finish(out, cur):
-            g1, g2 = (1.0 + (g - 1.0) * float(w[cur]) * intensity for g in gains)
-            return cls._band_gain(out, g1, g2, luma_w).cpu()
+            g1 = 1.0 + (gains[0] - 1.0) * float(w[cur]) * intensity
+            g2 = 1.0 + (gains[1] - 1.0) * float(w[cur]) * intensity
+            # 增益≈1 (过渡尾段) 直接返回, 省掉两次全分辨率频段滤波
+            if abs(g1 - 1.0) <= 1e-4 and abs(g2 - 1.0) <= 1e-4:
+                return out
+            return cls._band_gain(out, g1, g2, luma_w)
 
         for j, out in enumerate(pending):
             output[ref_n + j] = finish(out, j)
@@ -823,8 +846,8 @@ class PSLAdvancedVideoMatchV2(io.ComfyNode):
             if float(shift[cur].abs()) <= 1e-6 and float(w[cur]) <= 1e-6:
                 output[ref_n + cur] = vid[seam + cur]
                 continue
-            out = cls._tone_shift(vid[seam + cur].to(device), shift[cur], highlight_protect,
-                                  to_space, from_space)
+            out = cls._tone_shift(vid[seam + cur].to(device=device, dtype=torch.float32),
+                                  shift[cur], highlight_protect, to_space, from_space)
             output[ref_n + cur] = finish(out, cur)
 
         print(
@@ -843,22 +866,24 @@ class PSLAdvancedVideoMatchV2(io.ComfyNode):
                 stat_smoothing, stat_mode, color_space, match_mode,
                 cdf_weight, cross_channel, cdf_max_shift, cdf_chroma_guard, overlap_frames):
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        ref = reference_video.float()
-        vid = target_video.float()
-        B, H, W, _ = vid.shape
+        B, H, W, _ = target_video.shape
         if B == 0:
-            return io.NodeOutput(ref)
-        if ref.shape[0] == 0:
+            return io.NodeOutput(reference_video.float())
+        if reference_video.shape[0] == 0:
             raise ValueError("reference_video is empty")
-        if ref.shape[1:3] != vid.shape[1:3]:
+        if reference_video.shape[1:3] != target_video.shape[1:3]:
             raise ValueError(
                 "reference_video and target_video must share H/W; "
-                f"got {tuple(ref.shape[1:3])} vs {tuple(vid.shape[1:3])}"
+                f"got {tuple(reference_video.shape[1:3])} vs "
+                f"{tuple(target_video.shape[1:3])}"
             )
+        # seam: 逐帧流式处理, 输入保持原 dtype (fp16/bf16 不必整段上转 fp32)
         if str(stat_mode) == "seam":
             return io.NodeOutput(cls._execute_seam(
-                ref, vid, int(overlap_frames), int(fade_out), float(match_intensity),
-                float(highlight_protect), cls._scene_cuts(vid, device)))
+                reference_video, target_video, int(overlap_frames), int(fade_out),
+                float(match_intensity), float(highlight_protect)))
+        ref = reference_video.float()
+        vid = target_video.float()
 
         to_space, from_space, ranges = cls._space_fns(str(color_space), device)
         nbins = 512
