@@ -15,6 +15,8 @@ from .lora_step_schedule import PSLLoRAStepSchedule
 from .mask_paint_output import MaskPaintOutput
 from .memory_monitor import MemoryMonitorEnd, MemoryMonitorStart
 from .model_reroute import ModelReroute
+from .moss_image_merge import MOSSImageModelMergePerLayer
+from .moss_image_speedup import MOSSImageSpeedup
 from .persistent_output import PersistentOutput
 from .prompt_weight import MOSSImagePromptWeightPreset
 from .psl_rtx_chunked_combine import PSLRtxChunkedVideoCombine
@@ -53,6 +55,8 @@ _NODE_CLASSES = (
     PSLRtxChunkedVideoCombine,
     PSLAdvancedVideoMatchV2,
     MOSSImagePromptWeightPreset,
+    MOSSImageSpeedup,
+    MOSSImageModelMergePerLayer,
 )
 
 NODE_CLASS_MAPPINGS = {}
