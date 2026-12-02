@@ -27,6 +27,8 @@ Typing `psl` or `personal` in the node search box filters out every node in this
 | [Audio A/B Compare](#audio-ab-compare) | 两路音频合成一条左右分声道，戴耳机同时 A/B 对比 |
 | [Audio Styler](#audio-styler) | 预设风格化整条音频（电影感/现实/磁带/电话/Lo-fi），强度可调 + 节点内波形与实时试听 |
 | [Any Switch](#any-switch) | 可视化多路开关，勾选第几路输出第几路，或每趟随机一路 |
+| [Preset Pack](#preset-pack) | 把 sigmas/采样器/guider 等任意对象按连线顺序打成一个预设（动态输入） |
+| [Preset Unpack (6 Outputs)](#preset-unpack-6-outputs) | 按序号选一条预设拆成 6 路输出；超 6 个报错，缺的口吐 None |
 | [MiniMax H3 AV LoRA Stack](#minimax-h3-av-lora-stack) | 给 H3 音视频模型叠 8 路 LoRA，每路各自调音频/视频权重 |
 | [MiniMax H3 Attention Output Stream](#minimax-h3-attention-output-stream) | 二采省显存：attention out_proj 按 chunk 写回残差，不再物化完整投影结果 |
 | [MiniMax H3 Attention Kernel Stream](#minimax-h3-attention-kernel-stream) | 私有 ranged-output Sol-Attn kernel：attention out、完整 h 和完整 MLP 输出都不物化，需要本地编译扩展 |
@@ -117,6 +119,26 @@ The in-node panel (`ui/audio_styler.js`) draws the input waveform on top and the
 **中** —— 可视化多路开关：面板里勾选第几路就输出第几路（单选），一个都不选则输出 None。输入是 Any 类型的可增长列表，连满会自动长出下一个输入口（最多 10 路）。`mode` 切到 random 后每次运行随机挑一路输出——随机发生在**前端排队时**，会写进 prompt 从而改变缓存签名，因此本节点和下游每次都真正重跑，这正是随机模式要的语义；后端只在 selection 无效时兜底随机一次。列表里每行的条目名可以**双击原地改名**（回车确认、Esc 取消、留空恢复默认名）：名字存 `labels_json` 隐藏 widget，只随工作流文件持久化、不进 prompt，因此改名不会让下游缓存失效。面板高度随条目数自动增减（恒留 10px 余量），列表不会出现滚动条，多路时也不必手动把节点拉长。选中的那一路和模式都是普通 widget，随工作流文件持久化。**下游需要容忍 None。**
 
 **EN** — A visual multi-way switch: tick the Nth slot in the panel and that slot is output (single-select); tick nothing and you get None. Inputs are an autogrowing Any list that adds a slot as soon as you fill it (up to 10). In `mode=random` each run picks one connected input at random — the draw happens **in the front end at queue time**, so it lands in the prompt, changes the cache signature, and genuinely re-runs this node and everything downstream, which is exactly the semantics random mode needs. The back end only falls back to its own draw when the selection value is unusable (e.g. the API path with no front-end script). Every row's entry name is **double-click renameable** (Enter commits, Esc cancels, empty restores the default): names live in the hidden `labels_json` widget, which is saved with the workflow file but kept out of the prompt, so renaming never invalidates a downstream cache. The panel grows and shrinks with the entry count (always 10px of slack), so the list never scrolls and there is no need to stretch the node by hand. Both the picked slot and the mode are plain widgets, so they persist with the workflow. **Downstream nodes must tolerate None.**
+
+---
+
+### Preset Pack
+
+`nodes/preset_pack.py` · 分类 Category：`utils/preset`
+
+**中** —— 把一组任意类型的对象（sigmas、采样器、guider、model、条件……）按连线顺序打成一个预设，供 Preset Unpack 按序号取用——等于把"每次换工作流都要重连一遍的那束参数"做成了可命名的预设分支。输入是 Any 类型的可增长列表：连满自动长出下一个输入口，断开后自动回收并把后面的口前移重排；打包顺序就是输入口序号（input0、input1…）从小到大，与对象类型无关。输出是自定义类型 `PSL_PRESET`：前端只允许它接 Preset Unpack 的预设输入，避免把 MODEL 之类的线误接到预设口上。预设是**一次运行内的不透明 Python 对象**，不写进工作流文件、不能 JSON 序列化；缓存签名按图的连线计算，不会因为"每次运行新建一个预设"而失效。一个输入都不连时输出空预设（合法，但拆开后 6 个口全是 None，后端会打一条 warning）。槽位上限 12，超过 6 个对象的情况留给分解端报错，方便在打包处就把整束参数看完。
+
+**EN** — Packs an arbitrary collection of objects (sigmas, sampler, guider, model, conditioning, …) into one preset in wiring order, so Preset Unpack can pick it by index — effectively turning "the bundle of parameters I rewire every time" into a named preset branch. Inputs are an autogrowing Any list: filling the last slot grows the next one, and disconnecting a slot reclaims it and shifts the following ports up; the packing order is simply the input ordinal (`input0`, `input1`, …) ascending, regardless of type. The output is the custom type `PSL_PRESET`: the front end only lets it connect to a Preset Unpack preset input, so a MODEL or similar can't be plugged into a preset port by accident. A preset is an **opaque Python object valid for one run** — it is not saved into the workflow file and cannot be JSON-serialised; cache signatures are computed from graph links, so creating a fresh preset every run never defeats caching. Wiring nothing yields an empty preset (legal, but all six unpacked outputs are None and the back end logs a warning). Slots are capped at 12; presets holding more than six objects are rejected on the unpack side, so a whole parameter bundle can be inspected in one place.
+
+---
+
+### Preset Unpack (6 Outputs)
+
+`nodes/preset_pack.py` · `ui/preset_unpack.js` · 分类 Category：`utils/preset`
+
+**中** —— 接收一条或多条预设（可增长输入：preset0、preset1…），`index` 选择用第几条（0 基，直接对应输入口序号），把选中的预设按「槽序号 = 输出口序号」拆开：预设里槽 0 的对象走输出 1、槽 1 走输出 2……槽 5 走输出 6。预设里的对象超过 6 个（或占到了序数 ≥6 的槽）直接报错，错误信息会列出它占用的槽和每个槽的类名；不足 6 个时，多出来的输出口输出 None——下游收到 None 等价于没连线（`execution.py` 的 mark_missing 也是把输入置成 None），所以**下游必须容忍 None**。输出口是 Any（`*`）类型，可以接任意具体类型的输入（SIGMAS / SAMPLER / GUIDER / MODEL……都行），代价是**顺序接错前端拦不住**，只会在下游节点内部报错；因此运行后 `ui/preset_unpack.js` 会把 6 个输出口的标签改成「序号 · 类名」（如 `1 · Tensor`、`4 · 空`），切换 index 后重跑一次就能核对 6 条线是否对位。标签只写 output slot 的 label，不进 prompt、不参与缓存签名，随工作流文件保存，重跑自动刷新。`index` 是普通 widget，进 prompt 参与缓存签名，换预设会让本节点和下游重跑。预设输入只接受 `PSL_PRESET`：从 Any Switch 之类的 `*` 输出接过来可以连上，但运行时会明确报"收到的不是 PSL_PRESET"。本节点是输出节点，不接下游也能「运行到此节点」单独把预设拆开看标签。
+
+**EN** — Takes one or more presets (autogrowing inputs: preset0, preset1, …), uses `index` to choose which one (0-based, the input ordinal directly) and expands it with "slot ordinal = output slot": slot 0 goes to output 1, slot 1 to output 2, … slot 5 to output 6. A preset holding more than six objects (or occupying any slot ordinal ≥ 6) is a hard error that lists the slots it occupies and each slot's class name; with fewer than six objects the remaining outputs yield None — which downstream sees exactly like an unconnected input (`execution.py`'s mark_missing also sets the input to None), so **downstream nodes must tolerate None**. Outputs are Any (`*`), so they connect to any concrete input type (SIGMAS / SAMPLER / GUIDER / MODEL / …); the price is that **a wrong order cannot be caught by the front end** — it surfaces as an error inside the downstream node. That is what `ui/preset_unpack.js` is for: after a run it relabels the six outputs "ordinal · class" (e.g. `1 · Tensor`, `4 · empty`), so switching `index` and re-running shows at a glance whether the six wires line up. The label only writes the output slot's `label`; it never enters the prompt, never affects the cache signature, is saved with the workflow file and refreshes on the next run. `index` is an ordinary widget that does enter the prompt, so changing the preset re-runs this node and its downstream. Preset inputs only accept `PSL_PRESET`: wiring one from a `*` output such as Any Switch will connect but fail at run time with an explicit "not a PSL_PRESET" error. The node is an output node, so "run to this node" unpacks a preset on its own and updates the labels.
 
 ---
 
@@ -384,8 +406,8 @@ docs/model_reroute.md       Model Reroute 的用法、限制与兼容性表
   These nodes grew out of one person's workflows. They don't depend on each other — use any subset.
 - `audio_filter/dsp.py` 不依赖 ComfyUI，可直接 `python nodes/audio_filter/tests/test_dsp.py` 跑测试。
   `audio_filter/dsp.py` is ComfyUI-free; run `python nodes/audio_filter/tests/test_dsp.py` to test it standalone.
-- 多个节点会**主动输出 None 或阻断下游**（Any Switch / Image Container / Text Container / Persistent Output / Mask Paint Output），这是设计而非 bug，相关小节各自说明了取舍。
-  Several nodes deliberately output None or block downstream (Any Switch / Image Container / Text Container / Persistent Output / Mask Paint Output). That's design, not a bug — each section explains the trade-off.
+- 多个节点会**主动输出 None 或阻断下游**（Any Switch / Preset Unpack / Image Container / Text Container / Persistent Output / Mask Paint Output），这是设计而非 bug，相关小节各自说明了取舍。
+  Several nodes deliberately output None or block downstream (Any Switch / Preset Unpack / Image Container / Text Container / Persistent Output / Mask Paint Output). That's design, not a bug — each section explains the trade-off.
 
 ## License
 
