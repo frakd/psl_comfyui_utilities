@@ -5,6 +5,7 @@
 """
 
 import importlib.util
+import inspect
 import sys
 import types
 from pathlib import Path
@@ -248,6 +249,85 @@ def test_rgb24_quantization_matches_original_formula():
         assert (got == expected).all(), encoding
 
 
+def test_frame_slicer_keeps_only_the_trimmed_window():
+    """丢头/丢尾只裁剪首尾窗口，帧序其余部分原样通过。"""
+    for total in (1, 5, 10):
+        for drop in (0, 2, -2):
+            if abs(drop) >= total:
+                continue
+            reference = list(range(total))
+            seen = []
+            slicer = module._FrameSlicer(seen.append, total, drop)
+            for frame in reference:
+                slicer(frame)
+            expected = reference[max(0, drop):] if drop >= 0 else reference[:total + drop]
+            assert seen == expected, (total, drop, seen)
+            assert slicer.written == len(expected), (total, drop, slicer.written)
+            assert slicer.dropped == abs(drop), (total, drop, slicer.dropped)
+
+
+def test_resolve_drop_frames_bounds():
+    """绝对值超过单片输出帧数、或会把输出丢空时必须报错。"""
+    assert module._resolve_drop_frames(0, 199, 16, 2) == 199
+    assert module._resolve_drop_frames(32, 199, 16, 2) == 167
+    assert module._resolve_drop_frames(-32, 199, 16, 2) == 167
+    for bad in ((33, 199, 16, 2), (-33, 199, 16, 2), (5, 3, 16, 2), (1, 1, 16, 2)):
+        try:
+            module._resolve_drop_frames(*bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"应当报错：{bad}")
+
+
+def test_drop_frames_trims_output_stream_head_and_tail():
+    """丢帧作用在插帧后的输出帧序上，与分片、批次切法无关。"""
+    cases = 0
+    for encoding in (RGB8, RGB10A2):
+        for generated in (0, 1, 3):
+            reference = _reference(9, generated)
+            for drop in (0, 2, -2):
+                for hop in (1, 4):
+                    images = _source_frames(9, encoding)
+                    vsr = FakeVSR()
+                    frame_gen = FakeFrameGen(encoding) if generated else None
+                    writer, pbar = Writer(), ProgressBar()
+                    slicer = module._FrameSlicer(writer.write, len(reference), drop)
+                    with mock.patch.object(module.torch.cuda, "empty_cache", mock.Mock()), \
+                            mock.patch.object(module.torch.cuda, "is_available", lambda: True):
+                        module._encode_frames(
+                            images, 2, hop, torch.device("cpu"), encoding, vsr, frame_gen,
+                            generated, None, False, slicer, pbar,
+                        )
+                    expected = reference[drop:] if drop >= 0 else reference[:len(reference) + drop]
+                    context = (encoding, generated, drop, hop)
+                    assert _decoded(writer) == expected, context
+                    assert writer.writes == len(expected) == slicer.written, context
+                    assert slicer.dropped == abs(drop), context
+                    assert pbar.total == len(reference), "进度条应按丢帧前的处理量推进"
+                    cases += 1
+    print("drop_frames checked in %d configurations" % cases)
+
+
+def test_schema_appends_drop_frames_as_last_input():
+    inputs = {entry.id: entry for entry in module.PSLRtxChunkedVideoCombine.GET_SCHEMA().inputs}
+    names = list(inputs)
+    assert names[-1] == "drop_frames", names
+    drop = inputs["drop_frames"]
+    assert drop.default == 0, drop.default
+    assert drop.min < 0 and drop.max >= 65536, (drop.min, drop.max)
+    assert drop.step == 1, drop.step
+
+
+def test_execute_accepts_every_schema_input():
+    """schema 里声明的每个顶层输入都必须是 execute 的关键字参数（含新增的 drop_frames）。"""
+    node = module.PSLRtxChunkedVideoCombine
+    params = set(inspect.signature(node.execute).parameters) - {"cls"}
+    inputs = {entry.id for entry in node.GET_SCHEMA().inputs}
+    assert inputs <= params, inputs - params
+    assert "drop_frames" in params
+
+
 def test_schema_puts_interpolation_inputs_first():
     inputs = {entry.id: entry for entry in module.PSLRtxChunkedVideoCombine.GET_SCHEMA().inputs}
     names = list(inputs)
@@ -267,5 +347,10 @@ if __name__ == "__main__":
     test_resolve_generation()
     test_scale_one_bypass_rules()
     test_rgb24_quantization_matches_original_formula()
+    test_frame_slicer_keeps_only_the_trimmed_window()
+    test_resolve_drop_frames_bounds()
+    test_drop_frames_trims_output_stream_head_and_tail()
+    test_schema_appends_drop_frames_as_last_input()
     test_schema_puts_interpolation_inputs_first()
+    test_execute_accepts_every_schema_input()
     print("rtx chunked combine tests passed")

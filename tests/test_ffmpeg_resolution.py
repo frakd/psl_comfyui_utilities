@@ -153,11 +153,17 @@ def test_build_input_args_forwards_custom_path():
     assert args[0] == "FFMPEG" and args[-2:] == ["-i", "-"], args
 
 
-def test_both_nodes_expose_ffmpeg_path_last_with_empty_default():
-    for node in (video_memory.PSLVideoCombineMemory, rtx_module.PSLRtxChunkedVideoCombine):
-        inputs = list(node.GET_SCHEMA().inputs)
-        assert inputs[-1].id == "ffmpeg_path", (node.__name__, [i.id for i in inputs])
-        assert inputs[-1].default == "", (node.__name__, inputs[-1].default)
+def test_ffmpeg_path_defaults_empty_and_trim_control_follows_it():
+    """PSLVideoCombineMemory 仍以 ffmpeg_path 收尾；RTX 节点把新增的丢帧参数追加在它之后。"""
+    memory_inputs = list(video_memory.PSLVideoCombineMemory.GET_SCHEMA().inputs)
+    assert memory_inputs[-1].id == "ffmpeg_path", [i.id for i in memory_inputs]
+    assert memory_inputs[-1].default == ""
+
+    rtx_inputs = list(rtx_module.PSLRtxChunkedVideoCombine.GET_SCHEMA().inputs)
+    names = [i.id for i in rtx_inputs]
+    assert names[-2:] == ["ffmpeg_path", "drop_frames"], names
+    assert rtx_inputs[-2].default == "", rtx_inputs[-2].default
+    assert rtx_inputs[-1].default == 0, rtx_inputs[-1].default
 
 
 if __name__ == "__main__":
@@ -170,5 +176,5 @@ if __name__ == "__main__":
     test_resolution_is_cached_per_custom_path()
     test_imageio_probe_reads_binaries_dir_and_picks_newest()
     test_build_input_args_forwards_custom_path()
-    test_both_nodes_expose_ffmpeg_path_last_with_empty_default()
+    test_ffmpeg_path_defaults_empty_and_trim_control_follows_it()
     print("ffmpeg resolution tests passed")

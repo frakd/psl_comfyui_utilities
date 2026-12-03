@@ -21,6 +21,10 @@ PSLRtxChunkedVideoCombine（RTX Chunked Upscale Video Combine (Memory)）：
 分片末尾只做 empty_cache，不调 gc.collect()：张量靠引用计数即时释放，而一次
 全量 gc 要几百毫秒，分片小的时候比处理本身还贵。
 
+丢帧（drop_frames）：插帧放大完成、写入编码器之前，可丢掉若干输出帧。正值从
+第一个分片的开头丢，负值从最后一个分片的末尾丢，0 表示不丢；|drop_frames| 不得
+超过单个分片的输出帧数（frames_per_chunk × 倍数），否则直接报错。
+
 分片边界：帧对定义在输入帧序列上而不是分片上。若把每个分片独立插帧，会丢掉
 「上一片末帧 → 本片首帧」这一对之间的全部中间帧；这里跨分片保留上一帧的 GPU
 张量（仅一帧），输出帧序与不分片时完全一致：
@@ -198,6 +202,29 @@ def _bypasses_upscale(scale: float, quality: str) -> bool:
     return scale == 1.0 and not quality.startswith(("DENOISE_", "DEBLUR_"))
 
 
+def _resolve_drop_frames(drop_frames: int, out_frames: int, frames_per_chunk: int,
+                         frame_multiplier: int) -> int:
+    """校验丢帧参数，返回实际写入编码器的输出帧数。
+
+    drop_frames 以「插帧放大后」的输出帧为单位：正值从第一个分片头部丢，负值从
+    最后一个分片尾部丢，0 不丢。绝对值不得超过单个分片的输出帧数
+    （frames_per_chunk × frame_multiplier），也不允许把整段输出丢空。
+    """
+    chunk_out_frames = frames_per_chunk * frame_multiplier
+    if abs(drop_frames) > chunk_out_frames:
+        raise ValueError(
+            f"drop_frames 的绝对值不能超过单个分片的输出帧数（frames_per_chunk="
+            f"{frames_per_chunk} × 倍数={frame_multiplier} = {chunk_out_frames} 帧），"
+            f"实际为 {drop_frames}"
+        )
+    encoded_frames = out_frames - abs(drop_frames)
+    if encoded_frames < 1:
+        raise ValueError(
+            f"drop_frames={drop_frames} 会把 {out_frames} 个输出帧全部丢掉，至少要保留 1 帧"
+        )
+    return encoded_frames
+
+
 def _generate_frame(frame_gen, previous: torch.Tensor, current: torch.Tensor,
                     step: int, timestep, shot_change: bool) -> torch.Tensor:
     if timestep is None:
@@ -205,6 +232,32 @@ def _generate_frame(frame_gen, previous: torch.Tensor, current: torch.Tensor,
     else:
         result = frame_gen.run_at_timestep(previous, current, timestep, shot_change=shot_change)
     return torch.from_dlpack(result.image).clone()
+
+
+class _FrameSlicer:
+    """把插帧放大后的完整输出帧序列按「丢头/丢尾」裁剪后交给编码器。
+
+    drop_frames > 0：跳过第一个分片头部的 drop_frames 帧；
+    drop_frames < 0：跳过最后一个分片尾部的 -drop_frames 帧；
+    0：全部写入。帧序本身不变，只是少写首/尾若干帧。
+    """
+
+    def __init__(self, write, total_frames: int, drop_frames: int):
+        self._write = write
+        self._first = max(0, drop_frames)
+        self._end = total_frames + min(0, drop_frames)
+        self._index = 0
+        self.written = 0
+        self.dropped = 0
+
+    def __call__(self, frame) -> None:
+        index = self._index
+        self._index += 1
+        if self._first <= index < self._end:
+            self._write(frame)
+            self.written += 1
+        else:
+            self.dropped += 1
 
 
 def _encode_frames(images: torch.Tensor, frames_per_chunk: int, hop_frames: int, device: torch.device,
@@ -273,6 +326,7 @@ class PSLRtxChunkedVideoCombine(io.ComfyNode):
                 "再用 RTX Video Super Resolution 等比放大（scale by multiplier），逐片写入"
                 "同一条内存 MP4；全部分片完成后可选封装整段音轨，输出官方 VIDEO。插帧结果"
                 "不落地、每片结束立即释放该片缓存与显存，适合长视频低内存插帧放大。"
+                "插帧放大后、写入视频前可从头或尾丢弃若干输出帧再编码（drop_frames）。"
             ),
             inputs=[
                 io.Image.Input("images", tooltip="视频帧 [N,H,W,C]，float32 [0,1]。4 通道时 alpha 会被丢弃（H.264 不支持透明）。"),
@@ -328,6 +382,14 @@ class PSLRtxChunkedVideoCombine(io.ComfyNode):
                     "ffmpeg_path", default="",
                     tooltip="自定义 ffmpeg 可执行文件或其所在目录，可留空。填写后优先使用；留空或不可用时依次回退 PATH、imageio-ffmpeg 内置二进制。",
                 ),
+                io.Int.Input(
+                    "drop_frames", default=0, min=-65536, max=65536, step=1,
+                    tooltip=(
+                        "插帧放大完成、写入视频前丢弃的输出帧数（按插帧放大后的帧计）。正数从第一个分片开头丢，"
+                        "负数从最后一个分片末尾丢（如 -2 丢掉最后 2 帧），0 不丢。绝对值不能超过单个分片的输出"
+                        "帧数（frames_per_chunk × 倍数，超出直接报错）。"
+                    ),
+                ),
             ],
             outputs=[
                 io.Video.Output(display_name="video", tooltip="内存中的 MP4 视频（fragmented 容器，PyAV/官方节点完全兼容）。"),
@@ -340,7 +402,7 @@ class PSLRtxChunkedVideoCombine(io.ComfyNode):
                 fps: float, frames_per_chunk: int, scale: float, quality: str, strength: float,
                 image_encoding: str, format: str, pix_fmt: str, bitrate: int, megabit: bool,
                 crf: int, preset: str, audio: dict = None,
-                ffmpeg_path: str = "") -> io.NodeOutput:
+                ffmpeg_path: str = "", drop_frames: int = 0) -> io.NodeOutput:
         if images.dim() != 4 or images.shape[0] == 0:
             raise ValueError(f"images 应为非空 [N,H,W,C] 张量，实际 shape={tuple(images.shape)}")
         n_frames, height, width, channels = images.shape
@@ -366,6 +428,9 @@ class PSLRtxChunkedVideoCombine(io.ComfyNode):
         out_fps = fps * frame_multiplier
         out_frames = n_frames + (n_frames - 1) * generated_per_pair if interpolate else n_frames
         bypass_upscale = _bypasses_upscale(scale, quality)
+        encoded_frames = _resolve_drop_frames(
+            drop_frames, out_frames, frames_per_chunk, frame_multiplier
+        )
         if nvvfx is None and (interpolate or not bypass_upscale):
             raise RuntimeError(
                 f"nvvfx 未安装（{_VSR_IMPORT_ERROR}）：RTX Video Effects 需要 nvvfx 与 NVIDIA RTX GPU"
@@ -399,24 +464,30 @@ class PSLRtxChunkedVideoCombine(io.ComfyNode):
             if audio is not None:
                 args += [
                     "-c:a", "aac",
-                    "-af", f"apad=whole_dur={out_frames / out_fps + 1}",
+                    # 丢帧后视频更短：按实际写入的帧数补齐音轨再交给 -shortest 截断
+                    "-af", f"apad=whole_dur={encoded_frames / out_fps + 1}",
                     "-shortest",
                 ]
             args += ["-movflags", "+frag_keyframe+empty_moov", "-f", "mp4", "pipe:1"]
 
             proc, readers, out_buf, err_buf = _start_encoder(args)
+            # 进度条按「插帧后的全部输出帧」计：丢帧发生在写入编码器那一刻，处理量不变
             pbar = comfy.utils.ProgressBar(out_frames)
             device, device_index = _effect_device()
             hop_frames = max(1, _MAX_BATCH_PIXELS // (out_w * out_h))
             sdk_encoding = nvvfx.ImageEncoding.RGB10A2 if image_encoding == _ENCODING_RGB10A2 else nvvfx.ImageEncoding.RGB8
+            trim_info = ""
+            if drop_frames:
+                side = "头部" if drop_frames > 0 else "尾部"
+                trim_info = f"，丢帧 {abs(drop_frames)}（{side}），实际编码 {encoded_frames} 帧"
             logger.info(
                 "RTX 分片插帧放大开始：%d 帧 %dx%d → %d 帧 %dx%d @ %.2g fps，每片 %d 输入帧（共 %d 片），"
-                "插帧=%s，放大=%s，quality=%s，scale=%.2f",
+                "插帧=%s，放大=%s，quality=%s，scale=%.2f%s",
                 n_frames, width, height, out_frames, out_w, out_h, out_fps, frames_per_chunk,
                 (n_frames + frames_per_chunk - 1) // frames_per_chunk,
                 "x%d (%s)" % (frame_multiplier, mode) if interpolate else "关闭",
                 "跳过" if bypass_upscale else "开启",
-                quality, scale,
+                quality, scale, trim_info,
             )
 
             with torch.cuda.device(device), contextlib.ExitStack() as effects:
@@ -445,17 +516,24 @@ class PSLRtxChunkedVideoCombine(io.ComfyNode):
                     frame_gen.frame_multiplier = frame_multiplier
                     frame_gen.load()
 
+                slicer = _FrameSlicer(proc.stdin.write, out_frames, drop_frames)
                 _encode_frames(
                     images, frames_per_chunk, hop_frames, device, image_encoding, vsr, frame_gen,
-                    generated_per_pair, timestep, shot_change, proc.stdin.write, pbar,
+                    generated_per_pair, timestep, shot_change, slicer, pbar,
                 )
+                if slicer.written != encoded_frames or slicer.dropped != abs(drop_frames):
+                    raise RuntimeError(
+                        f"丢帧调度异常：输出 {out_frames} 帧、计划写入 {encoded_frames} 帧、"
+                        f"计划丢 {abs(drop_frames)} 帧，实际写入 {slicer.written} 帧、"
+                        f"丢弃 {slicer.dropped} 帧"
+                    )
 
             proc.stdin.flush()
             proc.stdin.close()
             out_buf = _finish_encoder(proc, readers, out_buf, err_buf, args)
             logger.info(
-                "RTX 分片插帧放大完成：%d 帧 → %d 帧 %dx%d，用时 %.1fs，视频 %.1f MB",
-                n_frames, out_frames, out_w, out_h, time.perf_counter() - started,
+                "RTX 分片插帧放大完成：%d 帧 → %d 帧 %dx%d%s，用时 %.1fs，视频 %.1f MB",
+                n_frames, out_frames, out_w, out_h, trim_info, time.perf_counter() - started,
                 out_buf.getbuffer().nbytes / 1e6,
             )
             return io.NodeOutput(InputImpl.VideoFromFile(out_buf))
