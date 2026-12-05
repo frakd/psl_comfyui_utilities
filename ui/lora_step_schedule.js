@@ -15,7 +15,7 @@ import { app } from '../../scripts/app.js';
 // ============================================================
 
 const NODE_ID = 'PSLLoRAStepSchedule';
-const PANEL_MIN_H = 205;
+const PANEL_MIN_H = 225;
 const CURVE_LABELS = {
     linear: '线性',
     ease_in: '二次加速',
@@ -97,6 +97,10 @@ function trimNumber(value, digits = 3) {
     let rounded = Math.round(value * scale) / scale;
     if (Object.is(rounded, -0)) rounded = 0;
     return String(rounded);
+}
+
+function clamp(value, lo, hi) {
+    return Math.min(hi, Math.max(lo, value));
 }
 
 function parseList(text) {
@@ -201,12 +205,11 @@ app.registerExtension({
         const statusEl = document.createElement('span');
         statusEl.className = 'psl-lsc-status';
 
-        function makeButton(label, title) {
+        function makeButton(label) {
             const button = document.createElement('button');
             button.type = 'button';
             button.className = 'psl-lsc-btn';
             button.textContent = label;
-            button.title = title;
             for (const eventName of [
                 'pointerdown', 'mousedown', 'pointerup', 'mouseup',
                 'click', 'dblclick', 'wheel', 'contextmenu',
@@ -216,14 +219,13 @@ app.registerExtension({
             return button;
         }
 
-        const generateBtn = makeButton('曲线生成', '按开始/结束强度、曲线和点数生成列表，写入强度列表');
-        const clearBtn = makeButton('清空', '清空强度列表，改为按曲线自动生成');
+        const generateBtn = makeButton('曲线生成');
+        const clearBtn = makeButton('清空');
 
         bar.append(statusEl, generateBtn, clearBtn);
 
         const canvas = document.createElement('canvas');
         canvas.className = 'psl-lsc-canvas';
-        canvas.title = '拖动圆点调整该调度点的强度；可用“曲线生成”或“清空”重置';
 
         const hint = document.createElement('div');
         hint.className = 'psl-lsc-hint';
@@ -286,7 +288,7 @@ app.registerExtension({
             const height = Math.max(1, canvas.clientHeight);
             const left = 34;
             const right = 10;
-            const top = 10;
+            const top = 26;
             const bottom = 18;
             return {
                 width,
@@ -327,19 +329,24 @@ app.registerExtension({
             };
         }
 
-        function hitTest(x, y, values, range, geo) {
-            if (!values.length) return -1;
-            let best = -1;
-            let bestDx = Infinity;
-            for (let i = 0; i < values.length; i += 1) {
-                const dx = Math.abs(xFor(i, values.length, geo) - x);
-                const dy = Math.abs(yFor(values[i], range, geo) - y);
-                if (dx <= 8 && dy <= 24 && dx < bestDx) {
-                    best = i;
-                    bestDx = dx;
-                }
-            }
-            return best;
+        function xIndexOf(x, y, count, geo) {
+            if (count <= 0) return -1;
+            if (x < geo.left - 4 || x > geo.left + geo.plotW + 4) return -1;
+            if (y < geo.top - 4 || y > geo.top + geo.plotH + 10) return -1;
+            if (count === 1) return 0;
+            const t = clamp((x - geo.left) / geo.plotW, 0, 1);
+            return Math.round(t * (count - 1));
+        }
+
+        function roundRectPath(context, x, y, w, h, r) {
+            const radius = Math.min(r, Math.max(0, w / 2), Math.max(0, h / 2));
+            context.beginPath();
+            context.moveTo(x + radius, y);
+            context.arcTo(x + w, y, x + w, y + h, radius);
+            context.arcTo(x + w, y + h, x, y + h, radius);
+            context.arcTo(x, y + h, x, y, radius);
+            context.arcTo(x, y, x + w, y, radius);
+            context.closePath();
         }
 
         function writeValues(values) {
@@ -451,12 +458,29 @@ app.registerExtension({
             if (state.error) {
                 statusEl.textContent = `强度列表解析失败：${state.error}`;
                 statusEl.style.color = '#e07a7a';
-                statusEl.title = '强度列表只能包含数字，用逗号/空格/换行分隔';
                 return;
             }
 
             // actual values (solid)
             strokePolyline(state.values, range, geo, '#4ea3e8', 1.8, []);
+
+            const focusIndex = Number.isInteger(drag?.index) ? drag.index : hoverIndex;
+            const validFocus =
+                focusIndex >= 0 && focusIndex < state.values.length ? focusIndex : -1;
+
+            // 悬浮/拖动时：竖向虚线标出当前聚焦的调度点
+            if (validFocus >= 0) {
+                const fx = xFor(validFocus, state.values.length, geo);
+                ctx.save();
+                ctx.beginPath();
+                ctx.setLineDash([3, 3]);
+                ctx.strokeStyle = 'rgba(127, 196, 255, 0.5)';
+                ctx.lineWidth = 1;
+                ctx.moveTo(fx, geo.top);
+                ctx.lineTo(fx, geo.top + geo.plotH);
+                ctx.stroke();
+                ctx.restore();
+            }
 
             const showDots = state.values.length <= 300;
             const radius = state.values.length > 64 ? 2 : 3.5;
@@ -465,38 +489,55 @@ app.registerExtension({
                 const y = yFor(state.values[i], range, geo);
                 if (showDots) {
                     ctx.beginPath();
-                    ctx.fillStyle = (drag && drag.index === i) || hoverIndex === i
-                        ? '#ffd479'
-                        : '#7fc4ff';
+                    ctx.fillStyle = i === validFocus ? '#ffd479' : '#7fc4ff';
                     ctx.arc(x, y, radius, 0, Math.PI * 2);
                     ctx.fill();
                 }
-                if (drag && drag.index === i) {
-                    const label = trimNumber(state.values[i], 4);
-                    ctx.font = '11px monospace';
-                    ctx.textAlign = 'left';
-                    ctx.textBaseline = 'middle';
-                    ctx.lineWidth = 3;
-                    ctx.strokeStyle = '#141414';
-                    ctx.strokeText(label, x + 7, y - 8);
-                    ctx.fillStyle = '#ffd479';
-                    ctx.fillText(label, x + 7, y - 8);
-                }
+            }
+
+            // 聚焦点：高亮圆环 + 顶部读数（#序号 + 强度）
+            if (validFocus >= 0) {
+                const fx = xFor(validFocus, state.values.length, geo);
+                const fy = yFor(state.values[validFocus], range, geo);
+                ctx.save();
+                ctx.beginPath();
+                ctx.arc(fx, fy, radius + 2.5, 0, Math.PI * 2);
+                ctx.strokeStyle = '#ffd479';
+                ctx.lineWidth = 1.5;
+                ctx.stroke();
+
+                const label = `#${validFocus}  ${trimNumber(state.values[validFocus], 3)}`;
+                ctx.font = '10px monospace';
+                const textW = ctx.measureText(label).width;
+                const badgeW = Math.max(46, textW + 12);
+                const badgeH = 15;
+                const badgeX = clamp(
+                    fx - badgeW / 2,
+                    geo.left,
+                    Math.max(geo.left, geo.left + geo.plotW - badgeW)
+                );
+                const badgeY = 4;
+                roundRectPath(ctx, badgeX, badgeY, badgeW, badgeH, 4);
+                ctx.fillStyle = '#0f1729';
+                ctx.fill();
+                ctx.strokeStyle = '#3a4a6a';
+                ctx.lineWidth = 1;
+                ctx.stroke();
+                ctx.fillStyle = '#cfe4ff';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText(label, badgeX + badgeW / 2, badgeY + badgeH / 2 + 0.5);
+                ctx.restore();
             }
 
             const curveName = readInputs().curve;
             const curveLabel = CURVE_LABELS[curveName] || curveName;
             if (state.manual) {
-                const pointCount = state.values.length;
-                const refCount = state.reference.length;
-                statusEl.textContent = `手动 · ${pointCount} 点`;
+                statusEl.textContent = `手动 · ${state.values.length} 点`;
                 statusEl.style.color = '#d0a04a';
-                statusEl.title = `强度列表来自手动输入；拖动圆点会实时写回。`
-                    + `曲线参考是 ${refCount} 点，点“清空”恢复自动生成。`;
             } else {
                 statusEl.textContent = `${curveLabel} · ${state.values.length} 点`;
                 statusEl.style.color = '#8ab4d8';
-                statusEl.title = '强度列表为空时按开始/结束强度和曲线生成；拖动圆点会写入手动列表';
             }
         }
 
@@ -586,9 +627,9 @@ app.registerExtension({
             if (state.error) return;
             const geo = layout();
             const point = localEventPoint(event);
-            const range = computeRange(state.values, state.reference);
-            const index = hitTest(point.x, point.y, state.values, range, geo);
+            const index = xIndexOf(point.x, point.y, state.values.length, geo);
             if (index < 0) return;
+            const range = computeRange(state.values, state.reference);
 
             let values = state.values;
             if (!state.manual) {
@@ -631,8 +672,7 @@ app.registerExtension({
                 }
                 return;
             }
-            const range = computeRange(state.values, state.reference);
-            const index = hitTest(point.x, point.y, state.values, range, geo);
+            const index = xIndexOf(point.x, point.y, state.values.length, geo);
             if (index !== hoverIndex) {
                 hoverIndex = index;
                 canvas.style.cursor = index >= 0 ? 'grab' : 'crosshair';
@@ -640,11 +680,33 @@ app.registerExtension({
             }
         }
 
+        function onWheel(event) {
+            event.preventDefault();
+            event.stopPropagation();
+            if (!event.deltaY) return;
+            const state = effectiveSchedule();
+            if (state.error) return;
+            const geo = layout();
+            const point = localEventPoint(event);
+            const index = xIndexOf(point.x, point.y, state.values.length, geo);
+            if (index < 0) return;
+
+            const values = (state.manual ? state.values : state.reference).slice();
+            const direction = event.deltaY < 0 ? 1 : -1;
+            values[index] = clamp(
+                Math.round((values[index] + direction * 0.05) * 1000) / 1000,
+                -100,
+                100
+            );
+            writeValues(values);
+            hoverIndex = index;
+            requestDraw();
+        }
+
         function endDrag(event) {
             if (!drag) return;
             event.stopPropagation();
             drag = null;
-            hoverIndex = -1;
             canvas.style.cursor = 'crosshair';
             try {
                 if (event.pointerId !== undefined && canvas.hasPointerCapture?.(event.pointerId)) {
@@ -653,12 +715,22 @@ app.registerExtension({
             } catch (error) {
                 console.warn('[PSLLoRAStepSchedule] releasePointerCapture 失败', error);
             }
+            // 松开后如果鼠标仍在图上，保持焦点读数；否则清空
+            const state = effectiveSchedule();
+            if (!state.error) {
+                const geo = layout();
+                const point = localEventPoint(event);
+                hoverIndex = xIndexOf(point.x, point.y, state.values.length, geo);
+            } else {
+                hoverIndex = -1;
+            }
+            canvas.style.cursor = hoverIndex >= 0 ? 'grab' : 'crosshair';
             requestDraw();
         }
 
         for (const eventName of [
             'pointerdown', 'pointermove', 'pointerup', 'pointercancel',
-            'mousedown', 'mouseup', 'dblclick', 'wheel', 'contextmenu',
+            'mousedown', 'mouseup', 'dblclick', 'contextmenu',
         ]) {
             canvas.addEventListener(eventName, (event) => event.stopPropagation());
         }
@@ -674,7 +746,7 @@ app.registerExtension({
                 requestDraw();
             }
         });
-        canvas.addEventListener('wheel', (event) => event.preventDefault(), { passive: false });
+        canvas.addEventListener('wheel', onWheel, { passive: false });
 
         const previousResize = node.onResize;
         node.onResize = function (...args) {
