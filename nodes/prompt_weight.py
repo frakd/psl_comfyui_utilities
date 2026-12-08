@@ -176,8 +176,13 @@ def _make_forward_wrapper(pairs, text_len, schedule=None, schedule_bias=None):
         batch, _, height, width = x.shape
         rows = _positive_rows(transformer_options, batch)
         if context.shape[1] != text_len:
-            warn_once("length", f"conditioning length {context.shape[1]} is not this node's {text_len}; "
-                                "weighting skipped (wire this node's conditioning output to the sampler)")
+            # rows == [] marks a pure uncond (CFG negative) pass: its context carries
+            # the negative prompt, so a length mismatch is expected and must stay
+            # silent. Only genuine miswiring (positive rows present) or an unknown
+            # positive/negative split still warns.
+            if rows is None or rows:
+                warn_once("length", f"conditioning length {context.shape[1]} is not this node's {text_len}; "
+                                    "weighting skipped (wire this node's conditioning output to the sampler)")
         elif rows is None:
             warn_once("rows", "cond_or_uncond is missing or uneven; cannot separate positive from negative, "
                               "weighting skipped")

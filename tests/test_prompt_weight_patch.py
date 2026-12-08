@@ -150,6 +150,59 @@ check("MOSS 有 bias 时保留 checkpoint attention 后端",
       captured.get("mask") is not None and captured["mask"][0, 2].item() == 3.0,
       repr(captured.get("mask")))
 
+# ---------- forward wrapper 长度告警：纯 uncond（CFG 负样本）路径应静默 ----------
+# 回归背景：cfg>1 时核心对正/负样本各调一次模型（cond 长度/键不一致无法 concat），
+# 负样本那次 context 是负面提示词的长度，与正样本 text_len 必然不符。旧逻辑对这种
+# 正常路径也打印 "conditioning length N is not this node's M" 误导用户去查接线。
+import logging
+
+
+class _LogCapture(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.messages = []
+
+    def emit(self, record):
+        self.messages.append(record.getMessage())
+
+
+def run_wrapper(cond_or_uncond, context_len, text_len=328):
+    """跑一次 wrapper，返回 (weighting skipped 告警列表, executor 是否被调, options)。"""
+    capture = _LogCapture()
+    root = logging.getLogger()
+    root.addHandler(capture)
+    called = []
+
+    def executor(x, timestep, context, transformer_options, **kwargs):
+        called.append(True)
+        return "done"
+
+    options = {} if cond_or_uncond is None else {"cond_or_uncond": cond_or_uncond}
+    wrapper = mod._make_forward_wrapper([(1, 2.0, 0.0)], text_len)
+    try:
+        wrapper(executor, torch.zeros(1, 4, 8, 8), torch.zeros(()),
+                torch.zeros(1, context_len, 16), options)
+    finally:
+        root.removeHandler(capture)
+    return [m for m in capture.messages if "weighting skipped" in m], bool(called), options
+
+
+warnings, called, _ = run_wrapper([1], 52)
+check("uncond 路径长度不符静默（不告警且照常放行）", warnings == [] and called, repr(warnings))
+
+warnings, called, _ = run_wrapper([0], 52)
+check("正样本路径长度不符仍告警（真接错）",
+      len(warnings) == 1 and "conditioning length 52 is not this node's 328" in warnings[0],
+      repr(warnings))
+
+warnings, called, options = run_wrapper([0], 328)
+check("正样本路径长度相符不告警且写入 state",
+      warnings == [] and called and mod._STATE_KEY in options, repr(warnings))
+
+warnings, called, _ = run_wrapper(None, 52)
+check("cond_or_uncond 缺失时长度不符仍告警（无法判断正负）", len(warnings) == 1, repr(warnings))
+
+
 if FAIL:
     print("失败的用例：" + ", ".join(FAIL))
     raise SystemExit(1)
