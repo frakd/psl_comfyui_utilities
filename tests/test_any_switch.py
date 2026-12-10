@@ -45,11 +45,11 @@ def test_schema_rand_seed():
     spec_map = {item.id: item.as_dict() for item in schema.inputs}
 
     rs = spec_map["rand_seed"]
-    # 原生 seed 控件：INT widget + 带默认值 + control_after_generate 为真
-    # （前端据此加骰子按钮与 randomize/increment/decrement/fixed 下拉，
-    #   默认档 randomize；控件下拉本身 serialize=false，不进签名）
+    # 原生 seed 控件：INT widget + 带默认值 + control_after_generate 为枚举串
+    # （前端按 typeof string 把下拉默认档停在该值——fixed；控件下拉本身
+    #   serialize=false，不进签名）
     assert rs.get("default") == 0
-    assert rs.get("control_after_generate") is True
+    assert rs.get("control_after_generate") == "fixed"
     assert rs.get("forceInput") is None      # 是 widget，不是纯连线口
     assert rs["optional"] is True            # 手搓 API prompt 漏传也合法
 

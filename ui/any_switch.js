@@ -267,7 +267,7 @@ app.registerExtension({
         randomBtn.type = 'button';
         randomBtn.className = 'asw-mode random';
         randomBtn.textContent = '随机输出';
-        randomBtn.title = '随机模式：按「随机数」控件的值选路（随机数 % 路数）。randomize 时每跑自动换值换路；fixed 时随机数不变则选路不变、命中缓存不重跑';
+        randomBtn.title = '随机模式：按「随机数」控件的值选路（随机数 % 路数）。fixed（默认）时随机数不变则选路不变、命中缓存不重跑；randomize 时每跑自动换值换路';
         modes.append(manualBtn, randomBtn);
 
         const list = document.createElement('div');

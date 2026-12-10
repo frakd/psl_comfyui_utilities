@@ -13,9 +13,9 @@ input_0 两种写法——序数一律取尾部数字）。
   后取下标）。随机数来自节点自带的「随机数」控件——ComfyUI 原生 seed 控件
   （整数输入框 + 骰子按钮 + randomize/increment/decrement/fixed 下拉，
   KSampler noise_seed 同款），不再掷任何内部随机数：
-  * 下拉 randomize（默认）：每跑结束自动换值 ⇒ 每跑换个随机数、换个路；
-  * 下拉 fixed：随机数不变 ⇒ 选路不变，且随机数进 prompt 参与缓存签名、
-    其余分量也不变 ⇒ 重复排队**命中节点缓存、不重跑**。
+  * 下拉 fixed（默认）：随机数不变 ⇒ 选路不变，且随机数进 prompt 参与
+    缓存签名、其余分量也不变 ⇒ 重复排队**命中节点缓存、不重跑**；
+  * 下拉 randomize：每跑结束自动换值 ⇒ 每跑换个随机数、换个路。
   前端排队时不掷骰子、运行后也不把命中路回写 selection（两者都会污染
   签名、破坏上面这条缓存语义）；命中高亮由 UI-only 变量记录。
 
@@ -62,8 +62,8 @@ class AnySwitch(io.ComfyNode):
                 "可视化多路开关：面板里勾选第几路就输出第几路（单选），不选则输出"
                 " None。输入是 Any 可增长列表——在画布上连满后会自动长出下一个输入"
                 "口。模式可切换为随机：按节点自带「随机数」控件的值确定性选路"
-                "（rand_seed % 路数）——控件设 randomize 时每跑自动换值、每跑换路；"
-                "设 fixed 时随机数不变则选路不变、重复排队命中缓存不重跑。"
+                "（rand_seed % 路数）——控件默认 fixed：随机数不变则选路不变、"
+                "重复排队命中缓存不重跑；设 randomize 时每跑自动换值、每跑换路。"
                 "下游节点需要容忍 None。"
             ),
             is_output_node=True,
@@ -81,8 +81,8 @@ class AnySwitch(io.ComfyNode):
                     tooltip=(
                         "manual：手动勾选，输出勾选的那一路（由前端面板控制）。\n"
                         "random：按「随机数」控件的值确定性选路（rand_seed % 路数）："
-                        "randomize 时每跑自动换值、每跑换路；fixed 时随机数不变则"
-                        "选路不变、命中缓存不重跑。"
+                        "fixed（默认）时随机数不变则选路不变、命中缓存不重跑；"
+                        "randomize 时每跑自动换值、每跑换路。"
                     ),
                 ),
                 io.String.Input(
@@ -111,14 +111,17 @@ class AnySwitch(io.ComfyNode):
                     default=0,
                     min=0,
                     max=0xffffffffffffffff,
-                    control_after_generate=True,
+                    # 传枚举字符串 = 下拉默认停在该档（前端按 typeof string 取默认，
+                    # 核心 PrimitiveInt 同款写法）；默认 fixed：随机数不变则选路不变、
+                    # 重复排队命中缓存。想要开箱即随机就改回 True / .randomize。
+                    control_after_generate=io.ControlAfterGenerate.fixed,
                     optional=True,
                     tooltip=(
-                        "随机数（ComfyUI 原生 seed 控件：骰子按钮 + randomize/"
-                        "increment/decrement/fixed 下拉）。随机模式按它选路——第 "
-                        "rand_seed % 已连接路数 路。randomize 时每跑结束自动换值、"
-                        "每跑换路；fixed 时随机数不变则选路不变，且重复排队命中缓存、"
-                        "不重跑。随机数本身进 prompt 参与缓存签名；下拉项不持久化"
+                        "随机数（ComfyUI 原生 seed 控件：骰子按钮 + fixed/randomize/"
+                        "increment/decrement 下拉，默认 fixed）。随机模式按它选路——"
+                        "第 rand_seed % 已连接路数 路。fixed 时随机数不变则选路不变，"
+                        "且重复排队命中缓存、不重跑；randomize 时每跑结束自动换值、"
+                        "每跑换路。随机数本身进 prompt 参与缓存签名；下拉项不持久化"
                         "（与核心 seed 控件一致）。"
                     ),
                 ),
