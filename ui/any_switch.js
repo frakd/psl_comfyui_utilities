@@ -8,9 +8,14 @@ import { app } from '../../scripts/app.js';
 //    1. 行列表：每个「已存在的 autogrow 输入槽」一行，显示连接状态，
 //       手动模式下点行即选中（单选）；随机模式下行点击禁用。
 //    2. 模式切换：手动 ⇄ 随机。
-//    3. 随机：在 selection widget 的 serializeValue 里掷骰子并写回——
-//       selection 进 prompt，签名每次都变 ⇒ 每次都从本节点重新运行；
-//       onExecuted 读后端回传的 psl_pick 把高亮同步到实际命中的那路。
+//    3. 随机：选路完全由后端按节点自带「随机数」seed 控件的值确定性决定
+//       （rand_seed % 路数），前端不掷任何内部随机数：
+//       - 排队时**不掷骰子**（旧版在 serializeValue 里掷、写进 selection）；
+//       - 运行后也**不把命中路回写 selection**——selection 进 prompt 参与缓存
+//         签名，回写会让「随机数没变」的下次排队也 miss；命中高亮记在
+//         UI-only 的 lastPick 里，onExecuted 读后端回传的 psl_pick 刷新。
+//       于是：seed 控件 randomize ⇒ 每跑换值换路；fixed 且值不变 ⇒ 选路不变
+//       且命中节点缓存、不重跑。
 //    4. 条目名：双击行内的「输入 N」原地改名（回车确认 / Esc 取消 / 留空回落
 //       默认名），存 labels_json 隐藏 widget。
 //  持久化：mode / selection 都是普通 widget（进 prompt + 随工作流保存），
@@ -187,6 +192,11 @@ app.registerExtension({
         }
 
         let labels = {};             // 序数（字符串）-> 自定义条目名
+        // 随机模式下最近一次运行实际命中的序数，只用于面板高亮。刻意不进
+        // selection widget：selection 进 prompt 参与缓存签名，运行后回写它会让
+        // 「随机数没变」的下次排队也 miss 缓存（签名多了一个会变的分量）。
+        // 选路由后端按「随机数」seed 控件的值确定性决定，前端只负责显示。
+        let lastPick = null;
         let editing = null;          // 编辑中的条目 { ordinal, text, input, name }
         let preClickSelection = null;  // 最近一次单击前的选中值（双击改名时撤销首跳）
         let lastClick = { ordinal: null, time: 0 };   // 上一次单击的序数与时刻
@@ -257,7 +267,7 @@ app.registerExtension({
         randomBtn.type = 'button';
         randomBtn.className = 'asw-mode random';
         randomBtn.textContent = '随机输出';
-        randomBtn.title = '每次运行从已连接的输入里随机挑一路；每次都会重新运行';
+        randomBtn.title = '随机模式：按「随机数」控件的值选路（随机数 % 路数）。randomize 时每跑自动换值换路；fixed 时随机数不变则选路不变、命中缓存不重跑';
         modes.append(manualBtn, randomBtn);
 
         const list = document.createElement('div');
@@ -273,26 +283,10 @@ app.registerExtension({
         manualBtn.addEventListener('click', (e) => { e.stopPropagation(); setMode('manual'); });
         randomBtn.addEventListener('click', (e) => { e.stopPropagation(); setMode('random'); });
 
-        // ---- 随机掷骰子：排队时写入 selection，签名每跑必变 ----
-        // 排除上一轮的选择避免连续重复：上一轮结果就是掷骰前的 selW.value
-        // （selection 随工作流持久化，刷新页面后由 onConfigure 恢复，跨刷新也有效）。
-        // 只约束相邻两次；候选里没有上一轮选择（首轮/上一路刚断开）时不排除，照常随机。
-        selW.serializeValue = () => {
-            if (isRandom()) {
-                const connected = autogrowSlots(node).filter((s) => s.link != null);
-                if (connected.length) {
-                    let candidates = connected;
-                    if (connected.length > 1) {
-                        const prev = selW.value;
-                        const filtered = connected.filter((s) => String(slotOrdinal(s.name)) !== prev);
-                        if (filtered.length) candidates = filtered;
-                    }
-                    const pick = candidates[Math.floor(Math.random() * candidates.length)];
-                    selW.value = String(slotOrdinal(pick.name));
-                }
-            }
-            return selW.value;
-        };
+        // 这里不再覆写 selection 的 serializeValue：旧版在排队时掷内部随机数
+        // 写进 selection（签名每跑必变 ⇒ 每跑重跑）。现在选路由后端按「随机数」
+        // seed 控件的值确定性决定，selection 在随机模式下保持原值原样进 prompt
+        // ——随机数不变时签名各分量都不变，重复排队命中缓存。
 
         // ---- 面板渲染 ----
         function syncUI() {
@@ -373,7 +367,10 @@ app.registerExtension({
         function renderRows() {
             const random = isRandom();
             const slots = autogrowSlots(node);
-            const selected = selW.value;
+            // 随机模式的高亮跟 lastPick（实际命中路）走——selection 在随机模式
+            // 下保持原值不动（保缓存签名），不能拿来当高亮依据；手动模式跟
+            // selection。lastPick 为 null（还没跑过/命中 None）时不高亮任何行。
+            const selected = random ? (lastPick ?? '') : selW.value;
             list.innerHTML = '';
             if (!slots.length) {
                 const hint = document.createElement('div');
@@ -527,13 +524,18 @@ app.registerExtension({
             return r;
         };
 
-        // 运行后同步随机命中（后端回传实际输出的序数）
+        // 运行后同步命中高亮（后端回传实际输出的序数）。
+        // 两种模式都**不回写 selW**：selection 进 prompt 参与缓存签名，随机模式
+        // 下回写它会让「随机数没变」的下次排队也 miss 缓存；手动模式下命中序数
+        // 本就由 selection 推出，回写是空操作。只记 lastPick 供面板高亮。
         const prevOnExecuted = node.onExecuted;
         node.onExecuted = function (output) {
             prevOnExecuted?.apply(this, arguments);
             const pick = output?.psl_pick;
             const ordinal = Array.isArray(pick) ? pick[0] : pick;
-            if (ordinal !== undefined && ordinal !== null) selW.value = String(ordinal);
+            if (ordinal !== undefined) {
+                lastPick = ordinal === null ? null : String(ordinal);
+            }
             renderRows();
         };
 
