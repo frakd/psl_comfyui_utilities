@@ -3,3 +3,5 @@
 *.zip
 *.rar
 *.log
+# 光影样张的原始下载与中间文件
+ui/assets/lighting/_raw/

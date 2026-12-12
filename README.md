@@ -41,6 +41,7 @@ Typing `psl` or `personal` in the node search box filters out every node in this
 | [Persistent Output](#persistent-output) | 三槽位记住前几趟运行的图/音频，断线后仍可复现做对比 |
 | [Refreshable Text Box](#refreshable-text-box) | 文本框自动刷新显示上游文本，且不污染运行缓存 |
 | [CLIP Text Encode (Cached)](#clip-text-encode-cached) | 文本编码结果按 (CLIP, 文本) 缓存，上游重跑但文本没变时不再重编码 |
+| [Lighting Prompt Builder](#lighting-prompt-builder) | 带预览图的光影提示词构建器：6 层 226 条图库多选 + 权重 + 一键风格（含自定义），输出提示词与结构化 JSON |
 | [MOSS-Image Prompt Weight (Presets)](#moss-image-prompt-weight-presets) | 预设短语列表合并进正面提示词并逐 token 加权，改权重不重编码 |
 | [MOSS-Image Speedup](#moss-image-speedup) | MOSS-Image 整网前向加速：低漂移步回放缓存的输出增量，sigma 空间外推 + 误差反馈自适应 |
 | [MOSS-Image Model Merge Per Layer (INT8)](#moss-image-model-merge-per-layer-int8) | 逐层调比例融合两个 MOSS-Image 模型（42 层 + 7 个非层组件，量化权重走运行时 patch） |
@@ -280,6 +281,22 @@ Caveat: the node itself is still executed by ComfyUI (its ancestor signature cha
 
 ---
 
+### Lighting Prompt Builder
+
+`nodes/lighting_prompt.py` · `ui/lighting_prompt.js` · `ui/lighting_catalog.json` · 分类 Category：`prompt/lighting`
+
+**中** —— 把「光影该怎么描述」做成带预览图的分区图库，共 6 层 226 个条目：光位（14）/ 光质与器材（36）/ 层次与光比（28）/ 色温与色彩（49）/ 镜头·介质·后期（74）/ 氛围与光效（25）。每条都有预览图——原有的光位、光质、光比条目与一键风格是代码画的示意图（俯视布光图、人脸明暗、器材图标），色温、胶片后期与氛围是 AI 生成的样张，后补的 53 条（顶逆光、环形灯、书形光、动机光、CTO/CTB、移轴、光绘，以及色偏、黑金、莫兰迪、高低对比与饱和等调色项）也是 AI 样张；鼠标悬停看大图。点一下多选一条，已选的条目在下方变成 chips，可加减权重（0.5–1.5，步长 0.1）或移除。
+顶部是「一键风格」：36 个有名字的光型（伦勃朗光、蝴蝶光、分割光、蚌壳光、黑色电影、黄金时刻、丁达尔体积光、王家卫……）加 10 个常用组合（经典棚拍人像、电影感低调、赛博朋克、复古胶片……）。套用会**整体替换**当前选择，再点一次取消，之后仍可手动增删（面板会标出「已修改」）。也可以把当前选择「存为风格」：自定义风格存在 `node.properties.psl_lighting_styles`，随工作流保存但**不进 prompt**，所以多存几条风格不会让节点缓存失效；支持导入/导出 JSON 与删除。
+互斥与冲突自动处理：同一互斥组（主光方向、灯位高度、软硬、阴影边缘、光比、影调、景深、对比度、饱和度、黑白/灰度）只留权重最高的一条，权重相同留后点的；被挤掉的条目不进提示词，但会列在 JSON 的 `dropped` 里。显式冲突（如顶光与仰角光同时选）只给警告，不替用户做决定。语言三档（英文 / 中文 / 双语）决定 `prompt` 输出哪一种；`json` 输出选中条目、权重、被挤掉的条目、警告和中英两版提示词。
+拼词逻辑只有 Python 一份：面板的实时预览走 `POST /psl/lighting/preview`（防抖 90ms，丢弃过期响应），面板预览与节点输出永远一致。节点不碰 CLIP，状态不变就命中缓存；词表改了不用重启（按 mtime 重读）；预览图缺失时卡片退回占位图。预览图可用 `tools/gen_lighting_diagrams.py`（示意图）与 `tools/gen_lighting_samples.py`（样张）重新生成；后补的 53 条样张走本机 ComfyUI 的 moss-image 工作流（`comfyui-imagegen` skill），提示词存在各条的 `sp` 字段里。
+
+**EN** — Turns “how do I describe this lighting” into a browsable gallery with preview thumbnails: 6 layers, 226 entries — light position (14) / quality & gear (36) / rig & ratio (28) / colour temperature & colour (49) / lens, film & post (74) / atmosphere & light effects (25). The original position, quality and ratio entries and the one-click styles use code-drawn diagrams (top-down lighting plots, face shading, gear icons); colour, film/post and atmosphere use AI-generated sample frames, as do the 53 later additions (top backlight, ring light, book light, motivated light, CTO/CTB, tilt-shift, light painting, colour casts, black & gold, Morandi, contrast and saturation grades, …); hover a card for a large preview. Click to multi-select; selected entries become chips you can re-weight (0.5–1.5 in 0.1 steps) or remove.
+The top bar holds one-click styles: 36 named lighting setups (Rembrandt, butterfly, split, clamshell, film noir, golden hour, god rays, Wong Kar-wai, …) plus 10 common recipes (classic studio portrait, cinematic low-key, cyberpunk, vintage film, …). Applying one **replaces the whole selection**; click again to cancel it, and you can still edit afterwards (the panel then shows “modified”). You can also save the current selection as a style of your own: custom styles live in `node.properties.psl_lighting_styles`, saved with the workflow but **never in the prompt**, so storing styles never invalidates the node cache; they can be imported, exported as JSON and deleted.
+Exclusions and conflicts are automatic: within a mutex group (key direction, light elevation, hardness, shadow edge, ratio, tone, depth of field, contrast, saturation, black & white / grayscale) only the highest-weighted entry survives — ties go to the one clicked last — and dropped entries stay out of the prompt but are listed in the JSON's `dropped`. Explicit conflicts (e.g. top light together with low-angle light) only warn and never override the user. A three-way language switch (English / Chinese / both) decides what `prompt` emits; `json` carries the selected entries, weights, dropped entries, warnings and both language variants.
+The prompt assembly exists only once, in Python: the panel's live preview calls `POST /psl/lighting/preview` (90 ms debounce, stale responses discarded), so the preview and the node output can never drift apart. The node never touches CLIP, so an unchanged state hits the cache; editing the catalog needs no restart (it is re-read by mtime); cards fall back to a placeholder when a thumbnail is missing. Thumbnails can be regenerated with `tools/gen_lighting_diagrams.py` (diagrams) and `tools/gen_lighting_samples.py` (samples); the 53 later sample frames were rendered through the local ComfyUI moss-image workflow (`comfyui-imagegen` skill), with the prompt kept in each entry's `sp` field.
+
+---
+
 ### MOSS-Image Prompt Weight (Presets)
 
 `nodes/prompt_weight.py` · `nodes/prompt_weight_core.py` · `ui/prompt_weight.js` · 分类 Category：`MOSS-Image/prompt`
@@ -395,7 +412,10 @@ nodes/                      节点后端 node back ends
                             suppressor + its DSP core and tests that run without a server
   audio_styler/             Audio Styler 的预设与 DSP 实现 preset definitions & DSP core
 ui/                         各节点的前端脚本 front-end scripts, served under /extensions/<pack name>/
+  lighting_catalog.json     光影词表（前端与 Python 共用）lighting vocabulary shared by the front end and Python
+  assets/lighting/          光影预览图：SVG 示意图 + webp 样张 lighting thumbnails: SVG diagrams + webp samples
 tests/                      脱离服务端可跑的节点单测 node unit tests that run without a server
+tools/                      光影预览图的生成脚本 generators for the lighting thumbnails
 docs/model_reroute.md       Model Reroute 的用法、限制与兼容性表
                             usage, limits and compatibility matrix for Model Reroute
 ```

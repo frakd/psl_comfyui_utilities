@@ -11,6 +11,7 @@ from .h3_prompt_weight import MiniMaxH3ImagePromptWeightPreset
 from .h3_seam_guide import MiniMaxH3SeamGuide
 from .h3_stream_attention import MiniMaxH3AttentionOutputStream
 from .image_container import ImageContainer
+from .lighting_prompt import PSLLightingPrompt
 from .lora_step_schedule import PSLLoRAStepSchedule
 from .mask_paint_output import MaskPaintOutput
 from .memory_monitor import MemoryMonitorEnd, MemoryMonitorStart
@@ -58,6 +59,7 @@ _NODE_CLASSES = (
     PSLRtxChunkedVideoCombine,
     PSLAdvancedVideoMatchV2,
     MOSSImagePromptWeightPreset,
+    PSLLightingPrompt,
     MOSSImageSpeedup,
     MOSSImageModelMergePerLayer,
 )
